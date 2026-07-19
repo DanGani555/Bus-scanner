@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>זיהוי קו אוטובוס</title>
+<style>
+  :root{
+    --bg:#000;
+    --fg:#fff;
+    --accent:#ffd400; /* high-contrast yellow, good for low-vision */
+    --danger:#ff5b4d;
+    --ok:#33e07a;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  html,body{
+    height:100%; margin:0; background:var(--bg); color:var(--fg);
+    font-family:-apple-system,Roboto,Segoe UI,Arial,sans-serif;
+    overflow:hidden;
+  }
+  #app{
+    position:relative; height:100dvh; width:100vw;
+    display:flex; flex-direction:column;
+  }
+
+  /* camera preview: small strip, this app is for a blind user so the
+     camera doesn't need to dominate the screen, but we keep it visible
+     for the sighted developer testing it, and for low-vision users. */
+  #camWrap{
+    position:relative; width:100%; height:34vh; background:#111;
+    border-bottom:3px solid #333; flex-shrink:0;
+  }
+  video{ width:100%; height:100%; object-fit:cover; display:block; }
+  canvas{ display:none; }
+
+  #scanFrame{
+    position:absolute; inset:12% 20%; border:3px solid var(--accent);
+    border-radius:10px; pointer-events:none; opacity:.85;
+  }
+
+  #status{
+    position:absolute; top:8px; left:8px; right:8px;
+    font-size:15px; font-weight:600; text-align:center;
+    color:#ccc; letter-spacing:.02em;
+  }
+
+  /* the main event: huge line number */
+  #result{
+    flex:1; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; text-align:center; padding:16px; gap:10px;
+  }
+  #lineLabel{
+    font-size:22px; color:#aaa; letter-spacing:.05em;
+  }
+  #lineNumber{
+    font-size:min(42vw, 260px); line-height:1; font-weight:800;
+    color:var(--accent);
+  }
+  #subInfo{
+    font-size:20px; color:#ddd; max-width:90%;
+  }
+
+  #idleHint{
+    font-size:28px; color:#888; padding:0 24px; text-align:center;
+  }
+
+  #controls{
+    display:flex; gap:12px; padding:16px; flex-shrink:0;
+  }
+  button{
+    flex:1; padding:20px; font-size:20px; font-weight:700;
+    border-radius:14px; border:none; cursor:pointer;
+  }
+  #btnRescan{ background:var(--accent); color:#000; }
+  #btnSpeak{ background:#222; color:#fff; border:2px solid #444; }
+
+  .sr-live{
+    position:absolute; width:1px; height:1px; overflow:hidden;
+    clip:rect(0 0 0 0);
+  }
+
+  #errorBox{
+    position:absolute; inset:0; background:#200; color:#ffb4ac;
+    display:none; align-items:center; justify-content:center;
+    text-align:center; padding:24px; font-size:20px; z-index:10;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <div id="camWrap">
+    <video id="video" playsinline muted autoplay></video>
+    <div id="scanFrame"></div>
+    <div id="status">מפעיל מצלמה...</div>
+  </div>
+
+  <div id="result">
+    <div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>
+  </div>
+
+  <div id="controls">
+    <button id="btnSpeak">🔊 חזור על ההכרזה</button>
+    <button id="btnRescan">סרוק שוב</button>
+  </div>
+
+  <div id="liveRegion" class="sr-live" aria-live="assertive" role="status"></div>
+  <div id="errorBox"></div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+/*
+  ====== DEMO LOOKUP TABLE (placeholder) ======
+  This maps a *decoded barcode string* -> a line number.
+  We don't yet know the real encoding format used on Israeli bus
+  validation stickers, so this is here purely so the pipeline can be
+  tested end-to-end with any barcode you have lying around (a product
+  barcode, a printed test barcode, etc).
+
+  Next step once you scan a REAL bus barcode: tell me exactly what
+  string comes out (it'll show on screen either way, decoded or not),
+  and we swap this function for a real-time lookup against the
+  Stride API (vehicle_ref -> current SIRI line), matched by the
+  operator/vehicle id embedded in the real barcode.
+*/
+function lookupLineForBarcode(rawValue) {
+  const demoTable = {
+    // add your own test barcodes here, left side = exact scanned string
+  };
+  if (demoTable[rawValue]) return demoTable[rawValue];
+  // fallback: if the raw value is purely numeric, just show it as "the line"
+  // so you can test with printed Code128/QR test codes immediately.
+  const digitsOnly = rawValue.replace(/\D/g, '');
+  if (digitsOnly) return digitsOnly.slice(-3); // last 3 digits, arbitrary demo rule
+  return null;
+}
+
+const els = {
+  status: document.getElementById('status'),
+  result: document.getElementById('result'),
+  liveRegion: document.getElementById('liveRegion'),
+  video: document.getElementById('video'),
+  canvas: document.getElementById('canvas'),
+  btnRescan: document.getElementById('btnRescan'),
+  btnSpeak: document.getElementById('btnSpeak'),
+  errorBox: document.getElementById('errorBox'),
+};
+
+let lastAnnouncement = '';
+let scanning = true;
+let detector = null;
+let usingFallback = false;
+let stream = null;
+
+function showError(msg){
+  els.errorBox.style.display = 'flex';
+  els.errorBox.textContent = msg;
+}
+
+function speak(text){
+  try{
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'he-IL';
+    u.rate = 1;
+    window.speechSynthesis.speak(u);
+  }catch(e){ /* speech not available */ }
+}
+
+function announceLine(lineStr, rawValue){
+  scanning = false;
+  els.result.innerHTML = `
+    <div id="lineLabel">קו</div>
+    <div id="lineNumber">${lineStr}</div>
+    <div id="subInfo">נסרק: ${rawValue}</div>
+  `;
+  const msg = `קו ${lineStr}`;
+  lastAnnouncement = msg;
+  els.liveRegion.textContent = msg;
+  speak(msg);
+  els.status.textContent = 'זוהה ✓';
+}
+
+function announceUnmapped(rawValue){
+  scanning = false;
+  els.result.innerHTML = `
+    <div id="lineLabel" style="color:var(--danger)">ברקוד נסרק אך לא זוהה קו</div>
+    <div id="subInfo" style="font-size:26px; word-break:break-all;">${rawValue}</div>
+  `;
+  const msg = 'ברקוד נסרק, לא נמצא קו מתאים';
+  lastAnnouncement = msg;
+  els.liveRegion.textContent = msg;
+  speak(msg);
+  els.status.textContent = 'לא זוהה קו';
+}
+
+function handleDecoded(rawValue){
+  if(!scanning) return; // ignore repeats until rescan pressed
+  const line = lookupLineForBarcode(rawValue);
+  if(line) announceLine(line, rawValue);
+  else announceUnmapped(rawValue);
+}
+
+els.btnRescan.addEventListener('click', () => {
+  scanning = true;
+  els.result.innerHTML = `<div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>`;
+  els.status.textContent = 'סורק...';
+});
+
+els.btnSpeak.addEventListener('click', () => {
+  if(lastAnnouncement) speak(lastAnnouncement);
+});
+
+async function startCamera(){
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    });
+    els.video.srcObject = stream;
+    await els.video.play();
+    els.status.textContent = 'סורק...';
+  }catch(err){
+    showError('לא הצלחתי לגשת למצלמה. ודא/י שנתת הרשאת מצלמה לדף הזה, ושהדף נפתח דרך HTTPS (לא כקובץ מקומי).\n\nפרטי שגיאה: ' + err.message);
+  }
+}
+
+async function initDetector(){
+  if('BarcodeDetector' in window){
+    try{
+      const formats = await BarcodeDetector.getSupportedFormats();
+      detector = new BarcodeDetector({ formats });
+      usingFallback = false;
+      return;
+    }catch(e){ /* fall through to zxing */ }
+  }
+  // fallback: load ZXing from CDN for browsers without native BarcodeDetector
+  usingFallback = true;
+  await loadZXing();
+}
+
+function loadZXing(){
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/zxing-library/0.20.0/index.min.js';
+    s.onload = () => {
+      try{
+        detector = new ZXing.BrowserMultiFormatReader();
+        resolve();
+      }catch(e){ reject(e); }
+    };
+    s.onerror = () => reject(new Error('zxing load failed'));
+    document.head.appendChild(s);
+  });
+}
+
+async function scanLoopNative(){
+  if(scanning && els.video.readyState >= 2){
+    try{
+      const codes = await detector.detect(els.video);
+      if(codes && codes.length > 0){
+        handleDecoded(codes[0].rawValue);
+      }
+    }catch(e){ /* transient detection errors are normal, ignore */ }
+  }
+  requestAnimationFrame(scanLoopNative);
+}
+
+function scanLoopZXing(){
+  if(!scanning){ setTimeout(scanLoopZXing, 300); return; }
+  const ctx = els.canvas.getContext('2d');
+  els.canvas.width = els.video.videoWidth;
+  els.canvas.height = els.video.videoHeight;
+  if(els.canvas.width === 0){ setTimeout(scanLoopZXing, 300); return; }
+  ctx.drawImage(els.video, 0, 0);
+  els.canvas.toBlob(async (blob) => {
+    try{
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = async () => {
+        try{
+          const result = await detector.decodeFromImageElement(img);
+          if(result) handleDecoded(result.getText());
+        }catch(e){ /* no code found this frame, normal */ }
+        URL.revokeObjectURL(url);
+        setTimeout(scanLoopZXing, 350);
+      };
+      img.src = url;
+    }catch(e){
+      setTimeout(scanLoopZXing, 350);
+    }
+  }, 'image/png');
+}
+
+(async function main(){
+  await startCamera();
+  try{
+    await initDetector();
+  }catch(e){
+    showError('לא הצלחתי לטעון את מנוע סריקת הברקודים. בדוק/י חיבור לאינטרנט ונסה/י לרענן.');
+    return;
+  }
+  if(usingFallback) scanLoopZXing();
+  else scanLoopNative();
+})();
+</script>
+</body>
+</html>
