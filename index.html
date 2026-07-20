@@ -112,29 +112,58 @@
 
 <script>
 /*
-  ====== DEMO LOOKUP TABLE (placeholder) ======
-  This maps a *decoded barcode string* -> a line number.
-  We don't yet know the real encoding format used on Israeli bus
-  validation stickers, so this is here purely so the pipeline can be
-  tested end-to-end with any barcode you have lying around (a product
-  barcode, a printed test barcode, etc).
+  ====== REAL LOOKUP (best-effort, first live attempt) ======
+  We confirmed from a real scan that the barcode payload contains an
+  8-digit run matching the bus's displayed ID (which looks like an
+  Israeli license plate, format XXX-XX-XXX). The Stride API's
+  siri_ride.vehicle_ref field is documented as "may be the license
+  number". So: extract the 8-digit vehicle id from the scanned
+  string, ask the Stride API for the most recent ride by that
+  vehicle, and read off its current line.
 
-  Next step once you scan a REAL bus barcode: tell me exactly what
-  string comes out (it'll show on screen either way, decoded or not),
-  and we swap this function for a real-time lookup against the
-  Stride API (vehicle_ref -> current SIRI line), matched by the
-  operator/vehicle id embedded in the real barcode.
+  We could NOT verify the exact endpoint/param names from the dev
+  sandbox (network restrictions there), so this is a calibrated
+  guess based on the API's documented URL pattern
+  (https://open-bus-stride-api.hasadna.org.il/<resource>/list).
+  If it's wrong, the debug panel below will show exactly what the
+  server said, so we can fix it in one more pass.
 */
-function lookupLineForBarcode(rawValue) {
-  const demoTable = {
-    // add your own test barcodes here, left side = exact scanned string
-  };
-  if (demoTable[rawValue]) return demoTable[rawValue];
-  // fallback: if the raw value is purely numeric, just show it as "the line"
-  // so you can test with printed Code128/QR test codes immediately.
-  const digitsOnly = rawValue.replace(/\D/g, '');
-  if (digitsOnly) return digitsOnly.slice(-3); // last 3 digits, arbitrary demo rule
-  return null;
+const STRIDE_BASE = 'https://open-bus-stride-api.hasadna.org.il';
+
+function extractVehicleId(rawValue) {
+  const digits = rawValue.replace(/\D/g, '');
+  if (digits.length >= 9) return digits.slice(1, 9);  // skip leading noise digit
+  if (digits.length === 8) return digits;
+  return digits || null;
+}
+
+async function lookupLineForBarcode(rawValue) {
+  const vehicleId = extractVehicleId(rawValue);
+  if (!vehicleId) return { line: null, debug: 'לא נמצאו ספרות בברקוד הסרוק' };
+
+  const url = `${STRIDE_BASE}/siri_rides/list?vehicle_refs=${vehicleId}&get_count=false&limit=1&order_by=id+desc`;
+  try {
+    const res = await fetch(url);
+    const text = await res.text();
+    if (!res.ok) {
+      return { line: null, debug: `HTTP ${res.status} מ-${url}\n${text.slice(0, 300)}` };
+    }
+    let data;
+    try { data = JSON.parse(text); } catch(e) {
+      return { line: null, debug: `תשובה לא-JSON:\n${text.slice(0, 300)}` };
+    }
+    const ride = Array.isArray(data) ? data[0] : (data.rides ? data.rides[0] : null);
+    if (!ride) {
+      return { line: null, debug: `לא נמצאה נסיעה לרכב ${vehicleId}. תשובה גולמית:\n${JSON.stringify(data).slice(0,300)}` };
+    }
+    // search the ride object for anything line-related, shape unconfirmed
+    const flat = JSON.stringify(ride);
+    const lineMatch = flat.match(/"line_ref"\s*:\s*"?(\w+)"?/);
+    if (lineMatch) return { line: lineMatch[1], debug: flat.slice(0, 300) };
+    return { line: null, debug: `רכב נמצא אך לא אותר line_ref. אובייקט הנסיעה:\n${flat.slice(0, 400)}` };
+  } catch (e) {
+    return { line: null, debug: `שגיאת רשת: ${e.message}\n(אולי חסימת CORS מהשרת)` };
+  }
 }
 
 const els = {
@@ -183,11 +212,12 @@ function announceLine(lineStr, rawValue){
   els.status.textContent = 'זוהה ✓';
 }
 
-function announceUnmapped(rawValue){
+function announceUnmapped(rawValue, debugInfo){
   scanning = false;
   els.result.innerHTML = `
     <div id="lineLabel" style="color:var(--danger)">ברקוד נסרק אך לא זוהה קו</div>
-    <div id="subInfo" style="font-size:26px; word-break:break-all;">${rawValue}</div>
+    <div id="subInfo" style="font-size:22px; word-break:break-all;">${rawValue}</div>
+    <div style="font-size:15px; color:#888; text-align:left; direction:ltr; white-space:pre-wrap; max-width:92%; margin-top:8px;">${(debugInfo||'').replace(/</g,'&lt;')}</div>
   `;
   const msg = 'ברקוד נסרק, לא נמצא קו מתאים';
   lastAnnouncement = msg;
@@ -196,11 +226,15 @@ function announceUnmapped(rawValue){
   els.status.textContent = 'לא זוהה קו';
 }
 
-function handleDecoded(rawValue){
+async function handleDecoded(rawValue){
   if(!scanning) return; // ignore repeats until rescan pressed
-  const line = lookupLineForBarcode(rawValue);
+  scanning = false; // lock immediately to avoid duplicate triggers while awaiting
+  els.status.textContent = 'מחפש קו...';
+  els.result.innerHTML = `<div id="idleHint">זוהה ברקוד — מחפש נתונים בזמן אמת...</div>`;
+  const { line, debug } = await lookupLineForBarcode(rawValue);
+  scanning = true; // re-allow announceLine/announceUnmapped to set state
   if(line) announceLine(line, rawValue);
-  else announceUnmapped(rawValue);
+  else announceUnmapped(rawValue, debug);
 }
 
 els.btnRescan.addEventListener('click', () => {
