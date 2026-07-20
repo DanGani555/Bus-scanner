@@ -128,7 +128,16 @@
   If it's wrong, the debug panel below will show exactly what the
   server said, so we can fix it in one more pass.
 */
+/*
+  ====== REAL LOOKUP (confirmed via Swagger docs) ======
+  Bus door barcode -> 8-digit vehicle_ref (looks like license plate).
+  ONE call to /siri_vehicle_locations/list does everything we need:
+  filter by siri_ride__vehicle_ref (exact match), sort by recorded_at_time
+  descending, and the top result already includes siri_route__line_ref
+  AND recorded_at_time in the same object — no chained calls needed.
+*/
 const STRIDE_BASE = 'https://open-bus-stride-api.hasadna.org.il';
+const FRESHNESS_THRESHOLD_MS = 4 * 60 * 1000; // 4 minutes — beyond this, don't trust it
 
 function extractVehicleId(rawValue) {
   const digits = rawValue.replace(/\D/g, '');
@@ -141,63 +150,34 @@ async function lookupLineForBarcode(rawValue) {
   const vehicleId = extractVehicleId(rawValue);
   if (!vehicleId) return { line: null, debug: 'לא נמצאו ספרות בברקוד הסרוק' };
 
-  const rideUrl = `${STRIDE_BASE}/siri_rides/list?vehicle_refs=${vehicleId}&get_count=false&limit=1&order_by=id+desc`;
-  let ride;
-  try {
-    const res = await fetch(rideUrl);
-    const text = await res.text();
-    if (!res.ok) return { line: null, debug: `שלב 1 (נסיעה) HTTP ${res.status}:\n${text.slice(0,300)}` };
-    const data = JSON.parse(text);
-    ride = Array.isArray(data) ? data[0] : (data.rides ? data.rides[0] : null);
-    if (!ride) return { line: null, debug: `לא נמצאה נסיעה לרכב ${vehicleId}. תשובה:\n${text.slice(0,300)}` };
-  } catch (e) {
-    return { line: null, debug: `שגיאת רשת בשלב 1: ${e.message}` };
-  }
-
-  // step 2: siri_route_id -> line_ref
-  const routeId = ride.siri_route_id;
-  if (!routeId) return { line: null, debug: `לנסיעה אין siri_route_id. אובייקט:\n${JSON.stringify(ride).slice(0,300)}` };
-
-  const routeUrl = `${STRIDE_BASE}/siri_routes/list?ids=${routeId}&get_count=false&limit=1`;
-  try {
-    const res = await fetch(routeUrl);
-    const text = await res.text();
-    if (!res.ok) return { line: null, debug: `שלב 2 (מסלול) HTTP ${res.status} מ-${routeUrl}:\n${text.slice(0,300)}` };
-    let data;
-    try { data = JSON.parse(text); } catch(e) {
-      return { line: null, debug: `שלב 2: תשובה לא-JSON:\n${text.slice(0,300)}` };
-    }
-    const route = Array.isArray(data) ? data[0] : (data.routes ? data.routes[0] : null);
-    if (!route) return { line: null, debug: `לא נמצא מסלול ${routeId}. תשובה:\n${text.slice(0,300)}` };
-    if (!route.line_ref) return { line: null, debug: `נמצא מסלול אך אין line_ref. אובייקט:\n${JSON.stringify(route).slice(0,300)}` };
-
-    // step 3: freshness check — is this ride's data actually current, or stale?
-    const freshness = await checkRideFreshness(ride.id);
-    return { line: route.line_ref, debug: JSON.stringify(route).slice(0, 300), freshness };
-  } catch (e) {
-    return { line: null, debug: `שגיאת רשת בשלב 2: ${e.message}` };
-  }
-}
-
-const FRESHNESS_THRESHOLD_MS = 4 * 60 * 1000; // 4 minutes — beyond this, don't trust it
-
-async function checkRideFreshness(rideId) {
-  const url = `${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride_ids=${rideId}&get_count=false&limit=1&order_by=recorded_at_time+desc`;
+  const url = `${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vehicleId}&order_by=recorded_at_time+desc&limit=1&get_count=false`;
   try {
     const res = await fetch(url);
-    if (!res.ok) return { ok: false, reason: `בדיקת טריות נכשלה (HTTP ${res.status})` };
-    const data = await res.json();
-    const loc = Array.isArray(data) ? data[0] : (data.locations ? data.locations[0] : null);
-    if (!loc || !loc.recorded_at_time) return { ok: false, reason: 'אין נתוני מיקום זמינים לנסיעה הזו' };
-    const recordedMs = new Date(loc.recorded_at_time).getTime();
-    const ageMs = Date.now() - recordedMs;
-    const ageMin = Math.round(ageMs / 60000);
-    if (ageMs > FRESHNESS_THRESHOLD_MS) {
-      return { ok: false, stale: true, ageMin, reason: `העדכון האחרון מלפני כ-${ageMin} דקות — לא בטוח שזה עדיין נכון` };
+    const text = await res.text();
+    if (!res.ok) return { line: null, debug: `HTTP ${res.status}:\n${text.slice(0,300)}` };
+    let data;
+    try { data = JSON.parse(text); } catch(e) {
+      return { line: null, debug: `תשובה לא-JSON:\n${text.slice(0,300)}` };
     }
-    return { ok: true, ageMin };
+    const loc = Array.isArray(data) ? data[0] : null;
+    if (!loc) return { line: null, debug: `לא נמצא מיקום לרכב ${vehicleId}. תשובה:\n${text.slice(0,300)}` };
+
+    const line = loc.siri_route__line_ref;
+    if (line === undefined || line === null) {
+      return { line: null, debug: `נמצאה רשומה אך אין siri_route__line_ref:\n${JSON.stringify(loc).slice(0,300)}` };
+    }
+
+    let freshness = { ok: true, ageMin: null };
+    if (loc.recorded_at_time) {
+      const ageMs = Date.now() - new Date(loc.recorded_at_time).getTime();
+      const ageMin = Math.round(ageMs / 60000);
+      freshness = ageMs > FRESHNESS_THRESHOLD_MS
+        ? { ok: false, stale: true, ageMin, reason: `העדכון האחרון מלפני כ-${ageMin} דקות — לא בטוח שזה עדיין נכון` }
+        : { ok: true, ageMin };
+    }
+    return { line: String(line), debug: JSON.stringify(loc).slice(0, 300), freshness };
   } catch (e) {
-    return { ok: false, reason: `שגיאת רשת בבדיקת טריות: ${e.message}` };
+    return { line: null, debug: `שגיאת רשת: ${e.message}` };
   }
 }
 
