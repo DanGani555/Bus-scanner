@@ -141,28 +141,63 @@ async function lookupLineForBarcode(rawValue) {
   const vehicleId = extractVehicleId(rawValue);
   if (!vehicleId) return { line: null, debug: 'לא נמצאו ספרות בברקוד הסרוק' };
 
-  const url = `${STRIDE_BASE}/siri_rides/list?vehicle_refs=${vehicleId}&get_count=false&limit=1&order_by=id+desc`;
+  const rideUrl = `${STRIDE_BASE}/siri_rides/list?vehicle_refs=${vehicleId}&get_count=false&limit=1&order_by=id+desc`;
+  let ride;
   try {
-    const res = await fetch(url);
+    const res = await fetch(rideUrl);
     const text = await res.text();
-    if (!res.ok) {
-      return { line: null, debug: `HTTP ${res.status} מ-${url}\n${text.slice(0, 300)}` };
-    }
+    if (!res.ok) return { line: null, debug: `שלב 1 (נסיעה) HTTP ${res.status}:\n${text.slice(0,300)}` };
+    const data = JSON.parse(text);
+    ride = Array.isArray(data) ? data[0] : (data.rides ? data.rides[0] : null);
+    if (!ride) return { line: null, debug: `לא נמצאה נסיעה לרכב ${vehicleId}. תשובה:\n${text.slice(0,300)}` };
+  } catch (e) {
+    return { line: null, debug: `שגיאת רשת בשלב 1: ${e.message}` };
+  }
+
+  // step 2: siri_route_id -> line_ref
+  const routeId = ride.siri_route_id;
+  if (!routeId) return { line: null, debug: `לנסיעה אין siri_route_id. אובייקט:\n${JSON.stringify(ride).slice(0,300)}` };
+
+  const routeUrl = `${STRIDE_BASE}/siri_routes/list?ids=${routeId}&get_count=false&limit=1`;
+  try {
+    const res = await fetch(routeUrl);
+    const text = await res.text();
+    if (!res.ok) return { line: null, debug: `שלב 2 (מסלול) HTTP ${res.status} מ-${routeUrl}:\n${text.slice(0,300)}` };
     let data;
     try { data = JSON.parse(text); } catch(e) {
-      return { line: null, debug: `תשובה לא-JSON:\n${text.slice(0, 300)}` };
+      return { line: null, debug: `שלב 2: תשובה לא-JSON:\n${text.slice(0,300)}` };
     }
-    const ride = Array.isArray(data) ? data[0] : (data.rides ? data.rides[0] : null);
-    if (!ride) {
-      return { line: null, debug: `לא נמצאה נסיעה לרכב ${vehicleId}. תשובה גולמית:\n${JSON.stringify(data).slice(0,300)}` };
-    }
-    // search the ride object for anything line-related, shape unconfirmed
-    const flat = JSON.stringify(ride);
-    const lineMatch = flat.match(/"line_ref"\s*:\s*"?(\w+)"?/);
-    if (lineMatch) return { line: lineMatch[1], debug: flat.slice(0, 300) };
-    return { line: null, debug: `רכב נמצא אך לא אותר line_ref. אובייקט הנסיעה:\n${flat.slice(0, 400)}` };
+    const route = Array.isArray(data) ? data[0] : (data.routes ? data.routes[0] : null);
+    if (!route) return { line: null, debug: `לא נמצא מסלול ${routeId}. תשובה:\n${text.slice(0,300)}` };
+    if (!route.line_ref) return { line: null, debug: `נמצא מסלול אך אין line_ref. אובייקט:\n${JSON.stringify(route).slice(0,300)}` };
+
+    // step 3: freshness check — is this ride's data actually current, or stale?
+    const freshness = await checkRideFreshness(ride.id);
+    return { line: route.line_ref, debug: JSON.stringify(route).slice(0, 300), freshness };
   } catch (e) {
-    return { line: null, debug: `שגיאת רשת: ${e.message}\n(אולי חסימת CORS מהשרת)` };
+    return { line: null, debug: `שגיאת רשת בשלב 2: ${e.message}` };
+  }
+}
+
+const FRESHNESS_THRESHOLD_MS = 4 * 60 * 1000; // 4 minutes — beyond this, don't trust it
+
+async function checkRideFreshness(rideId) {
+  const url = `${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride_ids=${rideId}&get_count=false&limit=1&order_by=recorded_at_time+desc`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return { ok: false, reason: `בדיקת טריות נכשלה (HTTP ${res.status})` };
+    const data = await res.json();
+    const loc = Array.isArray(data) ? data[0] : (data.locations ? data.locations[0] : null);
+    if (!loc || !loc.recorded_at_time) return { ok: false, reason: 'אין נתוני מיקום זמינים לנסיעה הזו' };
+    const recordedMs = new Date(loc.recorded_at_time).getTime();
+    const ageMs = Date.now() - recordedMs;
+    const ageMin = Math.round(ageMs / 60000);
+    if (ageMs > FRESHNESS_THRESHOLD_MS) {
+      return { ok: false, stale: true, ageMin, reason: `העדכון האחרון מלפני כ-${ageMin} דקות — לא בטוח שזה עדיין נכון` };
+    }
+    return { ok: true, ageMin };
+  } catch (e) {
+    return { ok: false, reason: `שגיאת רשת בבדיקת טריות: ${e.message}` };
   }
 }
 
@@ -198,18 +233,21 @@ function speak(text){
   }catch(e){ /* speech not available */ }
 }
 
-function announceLine(lineStr, rawValue){
+function announceLine(lineStr, rawValue, freshness){
   scanning = false;
+  const isStale = freshness && freshness.ok === false;
+  const caveat = isStale ? `<div style="font-size:20px; color:var(--danger); margin-top:6px;">⚠️ ${freshness.reason}</div>` : '';
   els.result.innerHTML = `
     <div id="lineLabel">קו</div>
     <div id="lineNumber">${lineStr}</div>
     <div id="subInfo">נסרק: ${rawValue}</div>
+    ${caveat}
   `;
-  const msg = `קו ${lineStr}`;
+  const msg = isStale ? `קו ${lineStr}, אבל לא בטוח — המידע לא עדכני` : `קו ${lineStr}`;
   lastAnnouncement = msg;
   els.liveRegion.textContent = msg;
   speak(msg);
-  els.status.textContent = 'זוהה ✓';
+  els.status.textContent = isStale ? 'זוהה, לא ודאי' : 'זוהה ✓';
 }
 
 function announceUnmapped(rawValue, debugInfo){
@@ -231,9 +269,9 @@ async function handleDecoded(rawValue){
   scanning = false; // lock immediately to avoid duplicate triggers while awaiting
   els.status.textContent = 'מחפש קו...';
   els.result.innerHTML = `<div id="idleHint">זוהה ברקוד — מחפש נתונים בזמן אמת...</div>`;
-  const { line, debug } = await lookupLineForBarcode(rawValue);
+  const { line, debug, freshness } = await lookupLineForBarcode(rawValue);
   scanning = true; // re-allow announceLine/announceUnmapped to set state
-  if(line) announceLine(line, rawValue);
+  if(line) announceLine(line, rawValue, freshness);
   else announceUnmapped(rawValue, debug);
 }
 
