@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>זיהוי קו אוטובוס</title>
+<style>
+  :root{
+    --bg:#000;
+    --fg:#fff;
+    --accent:#ffd400; /* high-contrast yellow, good for low-vision */
+    --danger:#ff5b4d;
+    --ok:#33e07a;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  html,body{
+    height:100%; margin:0; background:var(--bg); color:var(--fg);
+    font-family:-apple-system,Roboto,Segoe UI,Arial,sans-serif;
+    overflow:hidden;
+  }
+  #app{
+    position:relative; height:100dvh; width:100vw;
+    display:flex; flex-direction:column;
+  }
+
+  /* camera preview: small strip, this app is for a blind user so the
+     camera doesn't need to dominate the screen, but we keep it visible
+     for the sighted developer testing it, and for low-vision users. */
+  #camWrap{
+    position:relative; width:100%; height:34vh; background:#111;
+    border-bottom:3px solid #333; flex-shrink:0;
+  }
+  video{ width:100%; height:100%; object-fit:cover; display:block; }
+  canvas{ display:none; }
+
+  #scanFrame{
+    position:absolute; inset:12% 20%; border:3px solid var(--accent);
+    border-radius:10px; pointer-events:none; opacity:.85;
+  }
+
+  #status{
+    position:absolute; top:8px; left:8px; right:8px;
+    font-size:15px; font-weight:600; text-align:center;
+    color:#ccc; letter-spacing:.02em;
+  }
+
+  /* the main event: huge line number */
+  #result{
+    flex:1; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; text-align:center; padding:16px; gap:10px;
+  }
+  #lineLabel{
+    font-size:22px; color:#aaa; letter-spacing:.05em;
+  }
+  #lineNumber{
+    font-size:min(42vw, 260px); line-height:1; font-weight:800;
+    color:var(--accent);
+  }
+  #subInfo{
+    font-size:20px; color:#ddd; max-width:90%;
+  }
+
+  #idleHint{
+    font-size:28px; color:#888; padding:0 24px; text-align:center;
+  }
+
+  #controls{
+    display:flex; gap:12px; padding:16px; flex-shrink:0;
+  }
+  button{
+    flex:1; padding:20px; font-size:20px; font-weight:700;
+    border-radius:14px; border:none; cursor:pointer;
+  }
+  #btnRescan{ background:var(--accent); color:#000; }
+  #btnSpeak{ background:#222; color:#fff; border:2px solid #444; }
+
+  #stopRow{
+    display:flex; align-items:center; gap:12px; padding:0 16px 8px; flex-shrink:0;
+  }
+  #stopRow label{ font-size:20px; color:#ccc; }
+  #stopInput{
+    flex:1; font-size:26px; padding:12px; border-radius:12px;
+    border:2px solid #444; background:#111; color:#fff; text-align:center;
+  }
+
+  .sr-live{
+    position:absolute; width:1px; height:1px; overflow:hidden;
+    clip:rect(0 0 0 0);
+  }
+
+  #errorBox{
+    position:absolute; inset:0; background:#200; color:#ffb4ac;
+    display:none; align-items:center; justify-content:center;
+    text-align:center; padding:24px; font-size:20px; z-index:10;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <div id="camWrap">
+    <video id="video" playsinline muted autoplay></video>
+    <div id="scanFrame"></div>
+    <div id="status">מפעיל מצלמה...</div>
+  </div>
+
+  <div id="result">
+    <div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>
+  </div>
+
+  <div id="stopRow">
+    <label for="stopInput">מספר תחנה</label>
+    <input id="stopInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7" placeholder="לדוגמה 32514" autocomplete="off">
+  </div>
+
+  <div id="controls">
+    <button id="btnSpeak">🔊 חזור על ההכרזה</button>
+    <button id="btnRescan">סרוק שוב</button>
+  </div>
+
+  <div id="liveRegion" class="sr-live" aria-live="assertive" role="status"></div>
+  <div id="errorBox"></div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+/*
+  ====== REAL LOOKUP (best-effort, first live attempt) ======
+  We confirmed from a real scan that the barcode payload contains an
+  8-digit run matching the bus's displayed ID (which looks like an
+  Israeli license plate, format XXX-XX-XXX). The Stride API's
+  siri_ride.vehicle_ref field is documented as "may be the license
+  number". So: extract the 8-digit vehicle id from the scanned
+  string, ask the Stride API for the most recent ride by that
+  vehicle, and read off its current line.
+
+  We could NOT verify the exact endpoint/param names from the dev
+  sandbox (network restrictions there), so this is a calibrated
+  guess based on the API's documented URL pattern
+  (https://open-bus-stride-api.hasadna.org.il/<resource>/list).
+  If it's wrong, the debug panel below will show exactly what the
+  server said, so we can fix it in one more pass.
+*/
+/*
+  ====== REAL LOOKUP (confirmed via Swagger docs) ======
+  Bus door barcode -> 8-digit vehicle_ref (looks like license plate).
+  ONE call to /siri_vehicle_locations/list does everything we need:
+  filter by siri_ride__vehicle_ref (exact match), sort by recorded_at_time
+  descending, and the top result already includes siri_route__line_ref
+  AND recorded_at_time in the same object — no chained calls needed.
+*/
+const STRIDE_BASE = 'https://open-bus-stride-api.hasadna.org.il';
+const FRESHNESS_THRESHOLD_MS = 4 * 60 * 1000; // 4 minutes — beyond this, don't trust it
+// Our own proxy (holds the Ministry of Transport key server-side; the key is NOT in this file)
+const PROXY_BASE = 'https://busscan-dan.duckdns.org';
+
+function getStopCode(){
+  const el = document.getElementById('stopInput');
+  const v = (el && el.value || '').replace(/\D/g,'');
+  return v || null;
+}
+
+// Look up the bus among the visits the Ministry reports for the stop.
+async function lookupViaStop(stopCode, vehicleId){
+  const res = await fetch(`${PROXY_BASE}/stop/${stopCode}`);
+  if(!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  const visit = (data.visits || []).find(v => v.vehicle === vehicleId);
+  if(!visit) return { found:false, count:(data.visits||[]).length };
+  let freshness = { ok:true, ageMin:null };
+  if(visit.recorded_at){
+    const ageMs = Date.now() - new Date(visit.recorded_at).getTime();
+    const ageMin = Math.round(ageMs/60000);
+    freshness = ageMs > FRESHNESS_THRESHOLD_MS
+      ? { ok:false, stale:true, ageMin, reason:`העדכון האחרון מלפני כ-${ageMin} דקות — לא בטוח שזה עדיין נכון` }
+      : { ok:true, ageMin };
+  }
+  return { found:true, line:String(visit.line), freshness, debug:JSON.stringify(visit) };
+}
+
+function extractVehicleId(rawValue) {
+  const digits = rawValue.replace(/\D/g, '');
+  if (digits.length >= 9) return digits.slice(1, 9);  // skip leading noise digit
+  if (digits.length === 8) return digits;
+  return digits || null;
+}
+
+async function lookupLineForBarcode(rawValue) {
+  const vehicleId = extractVehicleId(rawValue);
+  if (!vehicleId) return { line: null, debug: 'לא נמצאו ספרות בברקוד הסרוק' };
+
+  // 1) Preferred: live Ministry of Transport data for the rider's stop
+  let stopNote = '';
+  const stopCode = getStopCode();
+  if(stopCode){
+    try{
+      const r = await lookupViaStop(stopCode, vehicleId);
+      if(r.found) return { line:r.line, debug:r.debug, freshness:r.freshness };
+      stopNote = `הרכב ${vehicleId} לא מופיע ברשימת האוטובוסים שמגיעים לתחנה ${stopCode} (${r.count} ברשימה). `;
+    }catch(e){
+      stopNote = `שגיאה בשרת התחנות (${e.message}). `;
+    }
+  } else {
+    stopNote = 'לא הוזן מספר תחנה. ';
+  }
+  // 2) Fallback: open Stride data (less reliable, may lag)
+  const url = `${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vehicleId}&order_by=recorded_at_time+desc&limit=1&get_count=false`;
+  try {
+    const res = await fetch(url);
+    const text = await res.text();
+    if (!res.ok) return { line: null, debug: `HTTP ${res.status}:\n${text.slice(0,300)}` };
+    let data;
+    try { data = JSON.parse(text); } catch(e) {
+      return { line: null, debug: `תשובה לא-JSON:\n${text.slice(0,300)}` };
+    }
+    const loc = Array.isArray(data) ? data[0] : null;
+    if (!loc) return { line: null, debug: `לא נמצא מיקום לרכב ${vehicleId}. תשובה:\n${text.slice(0,300)}` };
+
+    const line = loc.siri_route__line_ref;
+    if (line === undefined || line === null) {
+      return { line: null, debug: `נמצאה רשומה אך אין siri_route__line_ref:\n${JSON.stringify(loc).slice(0,300)}` };
+    }
+
+    let freshness = { ok: false, ageMin: null, reason: stopNote + 'המידע מהמאגר הפתוח ועשוי להיות מאחר' };
+    if (loc.recorded_at_time) {
+      const ageMs = Date.now() - new Date(loc.recorded_at_time).getTime();
+      const ageMin = Math.round(ageMs / 60000);
+      freshness = { ok: false, stale: ageMs > FRESHNESS_THRESHOLD_MS, ageMin,
+        reason: stopNote + `המידע מהמאגר הפתוח (עדכון לפני ${ageMin} דקות) ועשוי להיות לא מדויק` };
+    }
+    return { line: String(line), debug: JSON.stringify(loc).slice(0, 300), freshness };
+  } catch (e) {
+    return { line: null, debug: `שגיאת רשת: ${e.message}` };
+  }
+}
+
+const els = {
+  status: document.getElementById('status'),
+  result: document.getElementById('result'),
+  liveRegion: document.getElementById('liveRegion'),
+  video: document.getElementById('video'),
+  canvas: document.getElementById('canvas'),
+  btnRescan: document.getElementById('btnRescan'),
+  btnSpeak: document.getElementById('btnSpeak'),
+  errorBox: document.getElementById('errorBox'),
+};
+
+let lastAnnouncement = '';
+let scanning = true;
+let detector = null;
+let usingFallback = false;
+let stream = null;
+
+function showError(msg){
+  els.errorBox.style.display = 'flex';
+  els.errorBox.textContent = msg;
+}
+
+function speak(text){
+  try{
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'he-IL';
+    u.rate = 1;
+    window.speechSynthesis.speak(u);
+  }catch(e){ /* speech not available */ }
+}
+
+function announceLine(lineStr, rawValue, freshness){
+  scanning = false;
+  const isStale = freshness && freshness.ok === false;
+  const caveat = isStale ? `<div style="font-size:20px; color:var(--danger); margin-top:6px;">⚠️ ${freshness.reason}</div>` : '';
+  els.result.innerHTML = `
+    <div id="lineLabel">קו</div>
+    <div id="lineNumber">${lineStr}</div>
+    <div id="subInfo">נסרק: ${rawValue}</div>
+    ${caveat}
+  `;
+  const msg = isStale ? `קו ${lineStr}, אבל לא בטוח — המידע לא עדכני` : `קו ${lineStr}`;
+  lastAnnouncement = msg;
+  els.liveRegion.textContent = msg;
+  speak(msg);
+  els.status.textContent = isStale ? 'זוהה, לא ודאי' : 'זוהה ✓';
+}
+
+function announceUnmapped(rawValue, debugInfo){
+  scanning = false;
+  els.result.innerHTML = `
+    <div id="lineLabel" style="color:var(--danger)">ברקוד נסרק אך לא זוהה קו</div>
+    <div id="subInfo" style="font-size:22px; word-break:break-all;">${rawValue}</div>
+    <div style="font-size:15px; color:#888; text-align:left; direction:ltr; white-space:pre-wrap; max-width:92%; margin-top:8px;">${(debugInfo||'').replace(/</g,'&lt;')}</div>
+  `;
+  const msg = 'ברקוד נסרק, לא נמצא קו מתאים';
+  lastAnnouncement = msg;
+  els.liveRegion.textContent = msg;
+  speak(msg);
+  els.status.textContent = 'לא זוהה קו';
+}
+
+async function handleDecoded(rawValue){
+  if(!scanning) return; // ignore repeats until rescan pressed
+  scanning = false; // lock immediately to avoid duplicate triggers while awaiting
+  els.status.textContent = 'מחפש קו...';
+  els.result.innerHTML = `<div id="idleHint">זוהה ברקוד — מחפש נתונים בזמן אמת...</div>`;
+  const { line, debug, freshness } = await lookupLineForBarcode(rawValue);
+  scanning = true; // re-allow announceLine/announceUnmapped to set state
+  if(line) announceLine(line, rawValue, freshness);
+  else announceUnmapped(rawValue, debug);
+}
+
+(function(){
+  const el = document.getElementById('stopInput');
+  try{ const v = localStorage.getItem('stopCode'); if(v) el.value = v; }catch(e){}
+  el.addEventListener('input', () => { try{ localStorage.setItem('stopCode', el.value.replace(/\D/g,'')); }catch(e){} });
+})();
+
+els.btnRescan.addEventListener('click', () => {
+  scanning = true;
+  els.result.innerHTML = `<div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>`;
+  els.status.textContent = 'סורק...';
+});
+
+els.btnSpeak.addEventListener('click', () => {
+  if(lastAnnouncement) speak(lastAnnouncement);
+});
+
+async function startCamera(){
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    });
+    els.video.srcObject = stream;
+    await els.video.play();
+    els.status.textContent = 'סורק...';
+  }catch(err){
+    showError('לא הצלחתי לגשת למצלמה. ודא/י שנתת הרשאת מצלמה לדף הזה, ושהדף נפתח דרך HTTPS (לא כקובץ מקומי).\n\nפרטי שגיאה: ' + err.message);
+  }
+}
+
+async function initDetector(){
+  if('BarcodeDetector' in window){
+    try{
+      const formats = await BarcodeDetector.getSupportedFormats();
+      detector = new BarcodeDetector({ formats });
+      usingFallback = false;
+      return;
+    }catch(e){ /* fall through to zxing */ }
+  }
+  // fallback: load ZXing from CDN for browsers without native BarcodeDetector
+  usingFallback = true;
+  await loadZXing();
+}
+
+function loadZXing(){
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/zxing-library/0.20.0/index.min.js';
+    s.onload = () => {
+      try{
+        detector = new ZXing.BrowserMultiFormatReader();
+        resolve();
+      }catch(e){ reject(e); }
+    };
+    s.onerror = () => reject(new Error('zxing load failed'));
+    document.head.appendChild(s);
+  });
+}
+
+async function scanLoopNative(){
+  if(scanning && els.video.readyState >= 2){
+    try{
+      const codes = await detector.detect(els.video);
+      if(codes && codes.length > 0){
+        handleDecoded(codes[0].rawValue);
+      }
+    }catch(e){ /* transient detection errors are normal, ignore */ }
+  }
+  requestAnimationFrame(scanLoopNative);
+}
+
+function scanLoopZXing(){
+  if(!scanning){ setTimeout(scanLoopZXing, 300); return; }
+  const ctx = els.canvas.getContext('2d');
+  els.canvas.width = els.video.videoWidth;
+  els.canvas.height = els.video.videoHeight;
+  if(els.canvas.width === 0){ setTimeout(scanLoopZXing, 300); return; }
+  ctx.drawImage(els.video, 0, 0);
+  els.canvas.toBlob(async (blob) => {
+    try{
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = async () => {
+        try{
+          const result = await detector.decodeFromImageElement(img);
+          if(result) handleDecoded(result.getText());
+        }catch(e){ /* no code found this frame, normal */ }
+        URL.revokeObjectURL(url);
+        setTimeout(scanLoopZXing, 350);
+      };
+      img.src = url;
+    }catch(e){
+      setTimeout(scanLoopZXing, 350);
+    }
+  }, 'image/png');
+}
+
+(async function main(){
+  await startCamera();
+  try{
+    await initDetector();
+  }catch(e){
+    showError('לא הצלחתי לטעון את מנוע סריקת הברקודים. בדוק/י חיבור לאינטרנט ונסה/י לרענן.');
+    return;
+  }
+  if(usingFallback) scanLoopZXing();
+  else scanLoopNative();
+})();
+</script>
+</body>
+</html>
