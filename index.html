@@ -208,15 +208,38 @@ function renderStop(){
   if(!S.stop){ $('stopName').textContent = 'לא נבחרה תחנה'; $('stopMeta').textContent = ''; return; }
   $('stopName').textContent = S.stop.name || ('תחנה ' + S.stop.code);
   const parts = ['קוד ' + S.stop.code];
-  if(S.stop.dist_m != null) parts.push(`כ-${S.stop.dist_m} מ׳ ממך`);
+  if(S.stop.dist_m != null) parts.push(`כ-${S.stop.dist_m} מ׳ ממך` + (S.stop.dir ? ` (${S.stop.dir})` : ''));
   $('stopMeta').textContent = parts.join(' · ');
 }
 
+function compass(lat1, lon1, lat2, lon2){
+  const y = lat2 - lat1, x = (lon2 - lon1) * Math.cos(lat1 * Math.PI / 180);
+  const a = (Math.atan2(x, y) * 180 / Math.PI + 360) % 360;
+  return ['צפון','צפון-מזרח','מזרח','דרום-מזרח','דרום','דרום-מערב','מערב','צפון-מערב'][Math.round(a / 45) % 8];
+}
+function linesOf(visits){
+  const seen = [];
+  (visits || []).map(v => ({ l: String(v.line).trim(), t: parseEta(v.eta) }))
+    .filter(v => !isNaN(v.t)).sort((a,b) => a.t - b.t)
+    .forEach(v => { if(!seen.includes(v.l)) seen.push(v.l); });
+  return seen;
+}
+function destsOf(visits){
+  const seen = [];
+  (visits || []).map(v => ({ d: v.dest, t: parseEta(v.eta) }))
+    .filter(v => v.d && !isNaN(v.t)).sort((a,b) => a.t - b.t)
+    .forEach(v => { if(!seen.includes(v.d)) seen.push(v.d); });
+  return seen;
+}
 function renderNearList(){
   const box = $('nearList'); box.innerHTML = '';
   S.nearby.forEach(st => {
     const b = document.createElement('button'); b.className = 'pick';
-    b.innerHTML = `${st.name.replace(/</g,'&lt;')}<small>קוד ${st.code} · ${st.dist_m} מ׳</small>`;
+    const dir = st.dir ? ` · ${st.dir} ממך` : '';
+    const ln = (st.lines && st.lines.length ? `<small>קווים: ${st.lines.slice(0,8).join(', ')}</small>` : '')
+      + (st.dests && st.dests.length ? `<small>לכיוון: ${st.dests.slice(0,3).join(', ')}</small>` : '');
+    b.innerHTML = `${st.name.replace(/</g,'&lt;')}<small>קוד ${st.code} · ${st.dist_m} מ׳${dir}</small>${ln}`;
+    b.setAttribute('aria-label', `${st.name}, קוד ${st.code}, ${st.dist_m} מטר${st.dir ? ', ' + st.dir : ''}${st.lines && st.lines.length ? ', קווים ' + st.lines.slice(0,8).join(' ') : ''}${st.dests && st.dests.length ? ', לכיוון ' + st.dests.slice(0,3).join(' ו') : ''}`);
     b.addEventListener('click', () => { selectStop(st); $('stopPicker').classList.remove('open'); });
     box.appendChild(b);
   });
@@ -231,10 +254,24 @@ async function locate(){
       const { latitude:lat, longitude:lon, accuracy } = pos.coords;
       const d = await api(`/nearest?lat=${lat}&lon=${lon}&n=5`);
       S.nearby = d.stops || [];
-      renderNearList();
       if(!S.nearby.length) throw new Error('לא נמצאו תחנות קרובות');
-      await selectStop(S.nearby[0]);
-      if(accuracy > 80) setStatus(`דיוק המיקום נמוך (±${Math.round(accuracy)} מ׳). ודא שזו התחנה הנכונה, או החלף.`);
+      S.nearby.forEach(st => { st.dir = compass(lat, lon, st.lat, st.lon); });
+      // fetch arrivals of the closest stops so the picker can show their lines
+      await Promise.all(S.nearby.slice(0,4).map(async st => {
+        try{ const r = await api('/stop/' + st.code); st.visits = r.visits || []; st.lines = linesOf(st.visits); st.dests = destsOf(st.visits); }catch(_){ }
+      }));
+      renderNearList();
+      // prefer the nearest stop (within 150 m of the closest) where the target line arrives
+      let pick = S.nearby[0], byLine = false;
+      if(S.target){
+        const c = S.nearby.find(st => st.dist_m <= S.nearby[0].dist_m + 150 && st.lines && st.lines.includes(S.target));
+        if(c){ pick = c; byLine = true; }
+      }
+      await selectStop(pick);
+      const close = S.nearby.filter(st => st !== pick && Math.abs(st.dist_m - pick.dist_m) < 80);
+      if(byLine && pick !== S.nearby[0]) setStatus(`נבחרה תחנה ${pick.name} (${pick.dir} ממך) כי קו ${S.target} מגיע אליה.`);
+      else if(close.length && !byLine) setStatus('יש תחנה נוספת קרובה, כנראה בצד השני של הכביש. לחץ "החלף תחנה" כדי לראות את הקווים של כל אחת.');
+      else if(accuracy > 80) setStatus(`דיוק המיקום נמוך (±${Math.round(accuracy)} מ׳). ודא שזו התחנה הנכונה, או החלף.`);
       else setStatus('נבחרה התחנה הקרובה ביותר. אם אתה בצד השני של הכביש, לחץ "החלף תחנה".');
     }catch(e){
       setErr('לא הצלחתי לאתר תחנה: ' + e.message + '. אפשר להקליד מספר תחנה.');
@@ -250,7 +287,7 @@ async function locate(){
 }
 
 async function selectStop(st){
-  S.stop = { code:String(st.code), name:st.name || '', dist_m: st.dist_m };
+  S.stop = { code:String(st.code), name:st.name || '', dist_m: st.dist_m, dir: st.dir };
   store('lastStop', JSON.stringify(S.stop));
   renderStop();
   await refreshArrivals();
@@ -290,9 +327,9 @@ function renderArrivals(){
     const min = Math.round((v.t - nowAdj())/60000);
     const mine = tgt && String(v.line).trim() === tgt;
     const div = document.createElement('div'); div.className = 'card' + (mine ? ' mine' : '');
-    div.setAttribute('aria-label', `קו ${v.line}, ${minutesLabel(min)}${mine ? ', הקו שלך' : ''}`);
+    div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(min)}${mine ? ', הקו שלך' : ''}`);
     div.innerHTML = `<div class="num">${String(v.line).replace(/</g,'&lt;')}</div>
-      <div><div class="eta">${minutesLabel(min)}</div>${mine ? '<div class="sub">הקו שלך</div>' : ''}</div>`;
+      <div><div class="eta">${minutesLabel(min)}</div>${v.dest ? '<div class="sub">לכיוון ' + String(v.dest).replace(/</g,'&lt;') + '</div>' : ''}${mine ? '<div class="sub">הקו שלך</div>' : ''}</div>`;
     box.appendChild(div);
   });
   // my line banner
@@ -310,7 +347,7 @@ function arrivalsSpeech(){
   if(!S.stop) return 'לא נבחרה תחנה';
   let msg = (S.stop.name ? 'תחנה ' + S.stop.name + '. ' : '');
   if(!list.length) return msg + 'אין כרגע אוטובוסים צפויים.';
-  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}`).join('. ');
+  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}`).join('. ');
   if(S.target){
     const hit = upcoming().find(v => String(v.line).trim() === S.target);
     msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${minutesLabel(Math.round((hit.t - nowAdj())/60000))}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
