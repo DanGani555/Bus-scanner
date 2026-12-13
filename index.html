@@ -46,10 +46,19 @@
     direction:ltr; unicode-bidi:isolate; }
   .card .eta{ font-size:26px; font-weight:700; }
   .card .sub{ color:var(--dim); font-size:16px; }
-  .card.mine{ border-color:var(--ok); background:#08210f; }
-  .card.mine .num{ color:var(--ok); }
+  .card.mine{ border-color:#4da3ff; background:#08182a; }
+  .card.mine .num{ color:#4da3ff; }
+  .card.mine .sub.me{ color:#4da3ff; font-weight:700; }
+  .vbadge{ display:inline-block; margin-top:6px; padding:6px 12px; border-radius:999px; border:2px solid; font-size:17px; font-weight:800; font-family:inherit; background:transparent; cursor:pointer; }
+  .vbadge.v-ok{ color:var(--ok); border-color:var(--ok); background:#08210f; }
+  .vbadge.v-no{ color:var(--bad); border-color:var(--bad); background:#2a0a07; }
+  .vreason{ flex-basis:100%; font-size:18px; line-height:1.4; padding:10px 12px; border-radius:10px; margin-top:4px; }
+  .vreason.v-ok{ background:#08210f; color:#bff0cf; }
+  .vreason.v-no{ background:#2a0a07; color:#ffd0cb; }
+  .card{ flex-wrap:wrap; }
+  .card > div:nth-child(2){ flex:1 1 0; min-width:0; }
   #myLine{ font-size:22px; font-weight:700; padding:10px 14px; border-radius:12px; background:#111; }
-  #myLine.ok{ background:#08210f; color:var(--ok); }
+  #myLine.ok{ background:#08182a; color:#4da3ff; }
   #myLine.no{ color:var(--warn); }
   #status{ color:var(--dim); font-size:16px; min-height:22px; }
   #err{ color:var(--bad); font-size:18px; min-height:0; }
@@ -157,7 +166,7 @@ const REFRESH_MS = 15000;
 const STALE_MS = 4 * 60 * 1000;
 
 const $ = id => document.getElementById(id);
-const S = { stop:null, nearby:[], visits:[], skew:0, fetchedAt:0, target:'' };
+const S = { openWhy:new Set(), stop:null, nearby:[], visits:[], skew:0, fetchedAt:0, target:'' };
 
 /* ---------- small helpers ---------- */
 function store(k, v){ try{ if(v===undefined) return localStorage.getItem(k); localStorage.setItem(k, v); }catch(e){ return null; } }
@@ -177,6 +186,19 @@ function parseEta(s){
   let t = Date.parse(s);
   if(isNaN(t)) t = Date.parse(String(s).replace(/[+-]:\d\d$/, ''));   // malformed offset like "+:00": treat as local (Israel) wall time
   return t;
+}
+const VERIFY_MS = 3 * 60 * 1000;
+function verifyInfo(v){
+  const rec = parseEta(v.recorded_at);
+  const age = isNaN(rec) ? NaN : (Date.now() + S.skew - rec);
+  const ageTxt = ms => ms < 90000 ? `לפני ${Math.max(1, Math.round(ms/1000))} שניות`
+    : ms < 3600000 ? `לפני ${Math.round(ms/60000)} דקות` : `לפני ${Math.round(ms/3600000)} שעות`;
+  if(isNaN(age)) return { ok:false, why:'אין מידע מתי האוטובוס שלח מיקום בפעם האחרונה, ולכן הזמן הוא הערכה בלבד.' };
+  if(age > VERIFY_MS) return { ok:false, why:`האוטובוס לא שלח מיקום ${ageTxt(age)}. הזמן שמוצג כנראה לפי לוח הזמנים ולא לפי מיקום אמיתי, ולכן אי אפשר לסמוך עליו.` };
+  if(v.has_loc === false) return { ok:false, why:'לא התקבל מיקום מהאוטובוס, והזמן הוא הערכה בלבד.' };
+  if(v.confidence && /unreliable|uncertain|unknown/i.test(v.confidence) && !/probably|very/i.test(v.confidence))
+    return { ok:false, why:'המערכת מסמנת את המידע על האוטובוס הזה כלא אמין.' };
+  return { ok:true, why:`האוטובוס שלח מיקום ${ageTxt(Math.max(age,0))}. הזמן מחושב ממיקום אמיתי, אבל עדיין זו הערכה: תנועה יכולה לשנות אותו.` };
 }
 function minutesLabel(min){
   if(min <= 0) return 'מגיע עכשיו';
@@ -327,9 +349,17 @@ function renderArrivals(){
     const min = Math.round((v.t - nowAdj())/60000);
     const mine = tgt && String(v.line).trim() === tgt;
     const div = document.createElement('div'); div.className = 'card' + (mine ? ' mine' : '');
-    div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(min)}${mine ? ', הקו שלך' : ''}`);
+    const vi = verifyInfo(v);
+    div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(min)}, ${vi.ok ? 'מאומת' : 'לא מאומת'}${mine ? ', הקו שלך' : ''}`);
     div.innerHTML = `<div class="num">${String(v.line).replace(/</g,'&lt;')}</div>
-      <div><div class="eta">${minutesLabel(min)}</div>${v.dest ? '<div class="sub">לכיוון ' + String(v.dest).replace(/</g,'&lt;') + '</div>' : ''}${mine ? '<div class="sub">הקו שלך</div>' : ''}</div>`;
+      <div><div class="eta">${minutesLabel(min)}</div>${v.dest ? '<div class="sub">לכיוון ' + String(v.dest).replace(/</g,'&lt;') + '</div>' : ''}${mine ? '<div class="sub me">הקו שלך</div>' : ''}
+      <button class="vbadge ${vi.ok ? 'v-ok' : 'v-no'}" aria-expanded="false">${vi.ok ? '✓ מאומת' : '✕ לא מאומת'} · למה?</button></div>
+      <div class="vreason ${vi.ok ? 'v-ok' : 'v-no'}" role="status" hidden>${vi.why}</div>`;
+    const bt = div.querySelector('.vbadge'), rs = div.querySelector('.vreason');
+    const key = String(v.vehicle);
+    if(S.openWhy.has(key)){ rs.hidden = false; bt.setAttribute('aria-expanded','true'); }
+    bt.addEventListener('click', () => { rs.hidden = !rs.hidden; bt.setAttribute('aria-expanded', String(!rs.hidden));
+      if(rs.hidden) S.openWhy.delete(key); else { S.openWhy.add(key); speak(vi.why); } });
     box.appendChild(div);
   });
   // my line banner
@@ -337,7 +367,7 @@ function renderArrivals(){
   if(tgt && S.stop){
     const hit = list.find(v => String(v.line).trim() === tgt);
     my.style.display = 'block';
-    if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${minutesLabel(min)}`; }
+    if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${minutesLabel(min)} · ${verifyInfo(hit).ok ? 'מאומת' : 'לא מאומת'}`; }
     else { my.className = 'no'; my.textContent = `הקו שלך (${tgt}) לא ברשימת ההגעות הקרובות`; }
   } else my.style.display = 'none';
 }
@@ -347,7 +377,7 @@ function arrivalsSpeech(){
   if(!S.stop) return 'לא נבחרה תחנה';
   let msg = (S.stop.name ? 'תחנה ' + S.stop.name + '. ' : '');
   if(!list.length) return msg + 'אין כרגע אוטובוסים צפויים.';
-  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}`).join('. ');
+  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}, ${verifyInfo(v).ok ? 'מאומת' : 'לא מאומת'}`).join('. ');
   if(S.target){
     const hit = upcoming().find(v => String(v.line).trim() === S.target);
     msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${minutesLabel(Math.round((hit.t - nowAdj())/60000))}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
@@ -794,6 +824,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 3 · כיוון ויעד · 13.12 14:15</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 4 · אימות זמן · 13.12 14:40</div>
 </body>
 </html>
