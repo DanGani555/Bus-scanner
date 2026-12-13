@@ -1,421 +1,755 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="he" dir="rtl">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>זיהוי קו אוטובוס</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>מזהה אוטובוס</title>
 <style>
   :root{
-    --bg:#000;
-    --fg:#fff;
-    --accent:#ffd400; /* high-contrast yellow, good for low-vision */
-    --danger:#ff5b4d;
-    --ok:#33e07a;
+    --bg:#000; --fg:#fff; --dim:#aaa; --card:#161616; --line:#333;
+    --accent:#ffd400; --ok:#2ecc71; --bad:#ff5a4f; --warn:#ffb020;
   }
-  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
-  html,body{
-    height:100%; margin:0; background:var(--bg); color:var(--fg);
-    font-family:-apple-system,Roboto,Segoe UI,Arial,sans-serif;
-    overflow:hidden;
-  }
-  #app{
-    position:relative; height:100dvh; width:100vw;
-    display:flex; flex-direction:column;
-  }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; background:var(--bg); color:var(--fg);
+    font-family:system-ui,-apple-system,"Segoe UI",Arial,sans-serif; font-size:20px; }
+  body{ min-height:100vh; min-height:100dvh; }
+  .screen{ display:none; flex-direction:column; min-height:100dvh; padding:12px 14px 20px; gap:12px; }
+  .screen.active{ display:flex; }
+  h1{ margin:0; font-size:22px; color:var(--dim); font-weight:600; }
+  button{ font:inherit; font-weight:700; border:none; border-radius:14px; padding:16px; min-height:60px;
+    cursor:pointer; color:#000; background:var(--accent); }
+  button.secondary{ background:#222; color:#fff; border:2px solid #444; }
+  button.big{ min-height:84px; font-size:26px; }
+  button:disabled{ opacity:.5; }
+  button:focus-visible, input:focus-visible{ outline:4px solid #fff; outline-offset:2px; }
+  .row{ display:flex; gap:10px; }
+  .row > *{ flex:1; }
+  .panel{ background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; }
+  #stopName{ font-size:30px; font-weight:800; line-height:1.2; }
+  #stopMeta{ color:var(--dim); font-size:18px; margin-top:4px; }
+  #stopPicker{ display:none; gap:10px; flex-direction:column; }
+  #stopPicker.open{ display:flex; }
+  .pick{ background:#222; color:#fff; border:2px solid #444; text-align:start; font-weight:600; }
+  .pick small{ display:block; color:var(--dim); font-weight:400; }
+  input[type=text], input[type=search], input[type=number]{
+    width:100%; font:inherit; font-size:28px; padding:12px; border-radius:12px; border:2px solid #555;
+    background:#0b0b0b; color:#fff; text-align:center; min-height:60px; }
+  label{ display:block; color:var(--dim); margin-bottom:6px; font-size:18px; }
+  #arrivals{ display:flex; flex-direction:column; gap:10px; }
+  .card{ display:flex; align-items:center; gap:16px; background:var(--card); border:2px solid var(--line);
+    border-radius:16px; padding:12px 16px; }
+  .card .num{ font-size:56px; font-weight:900; min-width:110px; text-align:center; color:var(--accent);
+    direction:ltr; unicode-bidi:isolate; }
+  .card .eta{ font-size:26px; font-weight:700; }
+  .card .sub{ color:var(--dim); font-size:16px; }
+  .card.mine{ border-color:var(--ok); background:#08210f; }
+  .card.mine .num{ color:var(--ok); }
+  #myLine{ font-size:22px; font-weight:700; padding:10px 14px; border-radius:12px; background:#111; }
+  #myLine.ok{ background:#08210f; color:var(--ok); }
+  #myLine.no{ color:var(--warn); }
+  #status{ color:var(--dim); font-size:16px; min-height:22px; }
+  #err{ color:var(--bad); font-size:18px; min-height:0; }
+  .sr{ position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
 
-  /* camera preview: small strip, this app is for a blind user so the
-     camera doesn't need to dominate the screen, but we keep it visible
-     for the sighted developer testing it, and for low-vision users. */
-  #camWrap{
-    position:relative; width:100%; height:34vh; background:#111;
-    border-bottom:3px solid #333; flex-shrink:0;
-  }
-  video{ width:100%; height:100%; object-fit:cover; display:block; }
-  canvas{ display:none; }
-
-  #scanFrame{
-    position:absolute; inset:12% 20%; border:3px solid var(--accent);
-    border-radius:10px; pointer-events:none; opacity:.85;
-  }
-
-  #status{
-    position:absolute; top:8px; left:8px; right:8px;
-    font-size:15px; font-weight:600; text-align:center;
-    color:#ccc; letter-spacing:.02em;
-  }
-
-  /* the main event: huge line number */
-  #result{
-    flex:1; display:flex; flex-direction:column; align-items:center;
-    justify-content:center; text-align:center; padding:16px; gap:10px;
-  }
-  #lineLabel{
-    font-size:22px; color:#aaa; letter-spacing:.05em;
-  }
-  #lineNumber{
-    font-size:min(42vw, 260px); line-height:1; font-weight:800;
-    color:var(--accent);
-  }
-  #subInfo{
-    font-size:20px; color:#ddd; max-width:90%;
-  }
-
-  #idleHint{
-    font-size:28px; color:#888; padding:0 24px; text-align:center;
-  }
-
-  #controls{
-    display:flex; gap:12px; padding:16px; flex-shrink:0;
-  }
-  button{
-    flex:1; padding:20px; font-size:20px; font-weight:700;
-    border-radius:14px; border:none; cursor:pointer;
-  }
-  #btnRescan{ background:var(--accent); color:#000; }
-  #btnSpeak{ background:#222; color:#fff; border:2px solid #444; }
-
-  #stopRow{
-    display:flex; align-items:center; gap:12px; padding:0 16px 8px; flex-shrink:0;
-  }
-  #stopRow label{ font-size:20px; color:#ccc; }
-  #stopInput{
-    flex:1; font-size:26px; padding:12px; border-radius:12px;
-    border:2px solid #444; background:#111; color:#fff; text-align:center;
-  }
-
-  .sr-live{
-    position:absolute; width:1px; height:1px; overflow:hidden;
-    clip:rect(0 0 0 0);
-  }
-
-  #errorBox{
-    position:absolute; inset:0; background:#200; color:#ffb4ac;
-    display:none; align-items:center; justify-content:center;
-    text-align:center; padding:24px; font-size:20px; z-index:10;
-  }
+  /* identification screen */
+  #ident{ padding:0; gap:0; }
+  #identTop{ display:flex; gap:8px; padding:10px; }
+  #identTop button{ min-height:52px; padding:10px; font-size:18px; }
+  #identTop .tab.on{ background:var(--accent); color:#000; }
+  #identTop .tab{ background:#222; color:#fff; border:2px solid #444; }
+  #camWrap{ position:relative; background:#111; width:100%; }
+  #video{ display:block; width:100%; height:auto; max-height:52dvh; object-fit:contain; background:#000; }
+  #overlay{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  #zoomRow{ display:none; align-items:center; gap:10px; padding:6px 14px; }
+  #zoomRow input{ flex:1; height:36px; }
+  #identBanner{ margin:10px 14px 0; padding:16px; border-radius:16px; background:#161616; border:2px solid #333;
+    font-size:30px; font-weight:800; text-align:center; line-height:1.25; }
+  #identBanner.ok{ background:#08210f; border-color:var(--ok); color:var(--ok); }
+  #identBanner.no{ background:#2a0a07; border-color:var(--bad); color:var(--bad); }
+  #identBanner.warn{ border-color:var(--warn); color:var(--warn); }
+  #seen{ margin:8px 14px 0; color:var(--dim); font-size:18px; text-align:center; min-height:26px; }
+  #identHint{ margin:6px 14px 14px; color:var(--dim); font-size:16px; text-align:center; }
 </style>
 </head>
 <body>
-<div id="app">
 
+<!-- ======================= HOME ======================= -->
+<main id="home" class="screen active">
+  <h1>האוטובוסים בתחנה</h1>
+
+  <section class="panel" aria-label="תחנה">
+    <div id="stopName">מאתר תחנה…</div>
+    <div id="stopMeta"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="btnLocate" class="secondary">📍 אתר תחנה</button>
+      <button id="btnPick" class="secondary">החלף תחנה</button>
+    </div>
+    <div id="stopPicker" class="panel" style="margin-top:12px">
+      <div id="nearList" style="display:flex;flex-direction:column;gap:10px"></div>
+      <div>
+        <label for="manualStop">או הקלד מספר תחנה (מהשלט)</label>
+        <div class="row">
+          <input id="manualStop" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7" placeholder="32514" autocomplete="off">
+          <button id="btnManual" style="flex:0 0 110px">טען</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" aria-label="הקו שלי">
+    <label for="targetLine">הקו שאני מחכה לו (לא חובה)</label>
+    <div class="row">
+      <input id="targetLine" type="text" inputmode="numeric" maxlength="4" placeholder="לדוגמה 14" autocomplete="off">
+      <button id="btnClearLine" class="secondary" style="flex:0 0 100px">נקה</button>
+    </div>
+    <div id="myLine" style="margin-top:10px;display:none" aria-live="polite"></div>
+  </section>
+
+  <section aria-label="הגעות קרובות">
+    <h1 style="margin-bottom:8px">שלושת האוטובוסים הבאים</h1>
+    <div id="arrivals" aria-live="polite"></div>
+    <div id="status"></div>
+    <div id="err" role="alert"></div>
+  </section>
+
+  <div class="row">
+    <button id="btnSpeak" class="secondary big">🔊 הקרא</button>
+    <button id="btnRefresh" class="secondary big">⟳ רענן</button>
+  </div>
+  <button id="btnIdent" class="big">🚌 זיהוי אוטובוס</button>
+</main>
+
+<!-- ======================= IDENTIFY ======================= -->
+<main id="ident" class="screen">
+  <div id="identTop">
+    <button id="btnBack" class="secondary" style="flex:0 0 90px">‹ חזרה</button>
+    <button id="tabBarcode" class="tab">ברקוד</button>
+    <button id="tabNumber" class="tab">מספר קו</button>
+  </div>
   <div id="camWrap">
     <video id="video" playsinline muted autoplay></video>
-    <div id="scanFrame"></div>
-    <div id="status">מפעיל מצלמה...</div>
+    <canvas id="overlay"></canvas>
   </div>
+  <div id="zoomRow"><label for="zoom" style="margin:0">זום</label><input id="zoom" type="range"></div>
+  <div id="identBanner" aria-live="assertive">מפעיל מצלמה…</div>
+  <div id="seen"></div>
+  <div id="identHint"></div>
+</main>
 
-  <div id="result">
-    <div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>
-  </div>
-
-  <div id="stopRow">
-    <label for="stopInput">מספר תחנה</label>
-    <input id="stopInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7" placeholder="לדוגמה 32514" autocomplete="off">
-  </div>
-
-  <div id="controls">
-    <button id="btnSpeak">🔊 חזור על ההכרזה</button>
-    <button id="btnRescan">סרוק שוב</button>
-  </div>
-
-  <div id="liveRegion" class="sr-live" aria-live="assertive" role="status"></div>
-  <div id="errorBox"></div>
-</div>
-
-<canvas id="canvas"></canvas>
+<canvas id="cap" style="display:none"></canvas>
+<div id="live" class="sr" aria-live="assertive" role="status"></div>
 
 <script>
-/*
-  ====== REAL LOOKUP (best-effort, first live attempt) ======
-  We confirmed from a real scan that the barcode payload contains an
-  8-digit run matching the bus's displayed ID (which looks like an
-  Israeli license plate, format XXX-XX-XXX). The Stride API's
-  siri_ride.vehicle_ref field is documented as "may be the license
-  number". So: extract the 8-digit vehicle id from the scanned
-  string, ask the Stride API for the most recent ride by that
-  vehicle, and read off its current line.
-
-  We could NOT verify the exact endpoint/param names from the dev
-  sandbox (network restrictions there), so this is a calibrated
-  guess based on the API's documented URL pattern
-  (https://open-bus-stride-api.hasadna.org.il/<resource>/list).
-  If it's wrong, the debug panel below will show exactly what the
-  server said, so we can fix it in one more pass.
-*/
-/*
-  ====== REAL LOOKUP (confirmed via Swagger docs) ======
-  Bus door barcode -> 8-digit vehicle_ref (looks like license plate).
-  ONE call to /siri_vehicle_locations/list does everything we need:
-  filter by siri_ride__vehicle_ref (exact match), sort by recorded_at_time
-  descending, and the top result already includes siri_route__line_ref
-  AND recorded_at_time in the same object — no chained calls needed.
-*/
-const STRIDE_BASE = 'https://open-bus-stride-api.hasadna.org.il';
-const FRESHNESS_THRESHOLD_MS = 4 * 60 * 1000; // 4 minutes — beyond this, don't trust it
-// Our own proxy (holds the Ministry of Transport key server-side; the key is NOT in this file)
+/* =====================================================================
+   CONFIG — the Ministry of Transport key lives ONLY on our server.
+   ===================================================================== */
 const PROXY_BASE = 'https://busscan-dan.duckdns.org';
+const STRIDE_BASE = 'https://open-bus-stride-api.hasadna.org.il';   // fallback only
+const TESS_SRC = window.TESS_SRC || 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+const ZXING_SRC = window.ZXING_SRC || 'https://cdnjs.cloudflare.com/ajax/libs/zxing-library/0.20.0/index.min.js';
+const REFRESH_MS = 15000;
+const STALE_MS = 4 * 60 * 1000;
 
-function getStopCode(){
-  const el = document.getElementById('stopInput');
-  const v = (el && el.value || '').replace(/\D/g,'');
-  return v || null;
-}
+const $ = id => document.getElementById(id);
+const S = { stop:null, nearby:[], visits:[], skew:0, fetchedAt:0, target:'' };
 
-// Look up the bus among the visits the Ministry reports for the stop.
-async function lookupViaStop(stopCode, vehicleId){
-  const res = await fetch(`${PROXY_BASE}/stop/${stopCode}`);
-  if(!res.ok) throw new Error('HTTP ' + res.status);
-  const data = await res.json();
-  const visit = (data.visits || []).find(v => v.vehicle === vehicleId);
-  if(!visit) return { found:false, count:(data.visits||[]).length };
-  let freshness = { ok:true, ageMin:null };
-  if(visit.recorded_at){
-    const ageMs = Date.now() - new Date(visit.recorded_at).getTime();
-    const ageMin = Math.round(ageMs/60000);
-    freshness = ageMs > FRESHNESS_THRESHOLD_MS
-      ? { ok:false, stale:true, ageMin, reason:`העדכון האחרון מלפני כ-${ageMin} דקות — לא בטוח שזה עדיין נכון` }
-      : { ok:true, ageMin };
-  }
-  return { found:true, line:String(visit.line), freshness, debug:JSON.stringify(visit) };
-}
-
-function extractVehicleId(rawValue) {
-  const digits = rawValue.replace(/\D/g, '');
-  if (digits.length >= 9) return digits.slice(1, 9);  // skip leading noise digit
-  if (digits.length === 8) return digits;
-  return digits || null;
-}
-
-async function lookupLineForBarcode(rawValue) {
-  const vehicleId = extractVehicleId(rawValue);
-  if (!vehicleId) return { line: null, debug: 'לא נמצאו ספרות בברקוד הסרוק' };
-
-  // 1) Preferred: live Ministry of Transport data for the rider's stop
-  let stopNote = '';
-  const stopCode = getStopCode();
-  if(stopCode){
-    try{
-      const r = await lookupViaStop(stopCode, vehicleId);
-      if(r.found) return { line:r.line, debug:r.debug, freshness:r.freshness };
-      stopNote = `הרכב ${vehicleId} לא מופיע ברשימת האוטובוסים שמגיעים לתחנה ${stopCode} (${r.count} ברשימה). `;
-    }catch(e){
-      stopNote = `שגיאה בשרת התחנות (${e.message}). `;
-    }
-  } else {
-    stopNote = 'לא הוזן מספר תחנה. ';
-  }
-  // 2) Fallback: open Stride data (less reliable, may lag)
-  const url = `${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vehicleId}&order_by=recorded_at_time+desc&limit=1&get_count=false`;
-  try {
-    const res = await fetch(url);
-    const text = await res.text();
-    if (!res.ok) return { line: null, debug: `HTTP ${res.status}:\n${text.slice(0,300)}` };
-    let data;
-    try { data = JSON.parse(text); } catch(e) {
-      return { line: null, debug: `תשובה לא-JSON:\n${text.slice(0,300)}` };
-    }
-    const loc = Array.isArray(data) ? data[0] : null;
-    if (!loc) return { line: null, debug: `לא נמצא מיקום לרכב ${vehicleId}. תשובה:\n${text.slice(0,300)}` };
-
-    const line = loc.siri_route__line_ref;
-    if (line === undefined || line === null) {
-      return { line: null, debug: `נמצאה רשומה אך אין siri_route__line_ref:\n${JSON.stringify(loc).slice(0,300)}` };
-    }
-
-    let freshness = { ok: false, ageMin: null, reason: stopNote + 'המידע מהמאגר הפתוח ועשוי להיות מאחר' };
-    if (loc.recorded_at_time) {
-      const ageMs = Date.now() - new Date(loc.recorded_at_time).getTime();
-      const ageMin = Math.round(ageMs / 60000);
-      freshness = { ok: false, stale: ageMs > FRESHNESS_THRESHOLD_MS, ageMin,
-        reason: stopNote + `המידע מהמאגר הפתוח (עדכון לפני ${ageMin} דקות) ועשוי להיות לא מדויק` };
-    }
-    return { line: String(line), debug: JSON.stringify(loc).slice(0, 300), freshness };
-  } catch (e) {
-    return { line: null, debug: `שגיאת רשת: ${e.message}` };
-  }
-}
-
-const els = {
-  status: document.getElementById('status'),
-  result: document.getElementById('result'),
-  liveRegion: document.getElementById('liveRegion'),
-  video: document.getElementById('video'),
-  canvas: document.getElementById('canvas'),
-  btnRescan: document.getElementById('btnRescan'),
-  btnSpeak: document.getElementById('btnSpeak'),
-  errorBox: document.getElementById('errorBox'),
-};
-
-let lastAnnouncement = '';
-let scanning = true;
-let detector = null;
-let usingFallback = false;
-let stream = null;
-
-function showError(msg){
-  els.errorBox.style.display = 'flex';
-  els.errorBox.textContent = msg;
-}
-
+/* ---------- small helpers ---------- */
+function store(k, v){ try{ if(v===undefined) return localStorage.getItem(k); localStorage.setItem(k, v); }catch(e){ return null; } }
 function speak(text){
   try{
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'he-IL';
-    u.rate = 1;
-    window.speechSynthesis.speak(u);
-  }catch(e){ /* speech not available */ }
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text); u.lang = 'he-IL'; u.rate = 1;
+    speechSynthesis.speak(u);
+  }catch(e){}
+  $('live').textContent = text;
 }
-
-function announceLine(lineStr, rawValue, freshness){
-  scanning = false;
-  const isStale = freshness && freshness.ok === false;
-  const caveat = isStale ? `<div style="font-size:20px; color:var(--danger); margin-top:6px;">⚠️ ${freshness.reason}</div>` : '';
-  els.result.innerHTML = `
-    <div id="lineLabel">קו</div>
-    <div id="lineNumber">${lineStr}</div>
-    <div id="subInfo">נסרק: ${rawValue}</div>
-    ${caveat}
-  `;
-  const msg = isStale ? `קו ${lineStr}, אבל לא בטוח — המידע לא עדכני` : `קו ${lineStr}`;
-  lastAnnouncement = msg;
-  els.liveRegion.textContent = msg;
-  speak(msg);
-  els.status.textContent = isStale ? 'זוהה, לא ודאי' : 'זוהה ✓';
+function buzz(p){ try{ navigator.vibrate && navigator.vibrate(p); }catch(e){} }
+function digitsOf(s){ return String(s == null ? '' : s).replace(/\D/g,''); }
+function nowAdj(){ return Date.now() + S.skew; }
+function parseEta(s){
+  if(!s) return NaN;
+  let t = Date.parse(s);
+  if(isNaN(t)) t = Date.parse(String(s).replace(/[+-]:\d\d$/, ''));   // malformed offset like "+:00": treat as local (Israel) wall time
+  return t;
 }
-
-function announceUnmapped(rawValue, debugInfo){
-  scanning = false;
-  els.result.innerHTML = `
-    <div id="lineLabel" style="color:var(--danger)">ברקוד נסרק אך לא זוהה קו</div>
-    <div id="subInfo" style="font-size:22px; word-break:break-all;">${rawValue}</div>
-    <div style="font-size:15px; color:#888; text-align:left; direction:ltr; white-space:pre-wrap; max-width:92%; margin-top:8px;">${(debugInfo||'').replace(/</g,'&lt;')}</div>
-  `;
-  const msg = 'ברקוד נסרק, לא נמצא קו מתאים';
-  lastAnnouncement = msg;
-  els.liveRegion.textContent = msg;
-  speak(msg);
-  els.status.textContent = 'לא זוהה קו';
+function minutesLabel(min){
+  if(min <= 0) return 'מגיע עכשיו';
+  if(min === 1) return 'בעוד דקה';
+  if(min === 2) return 'בעוד שתי דקות';
+  return `בעוד ${min} דקות`;
 }
-
-async function handleDecoded(rawValue){
-  if(!scanning) return; // ignore repeats until rescan pressed
-  scanning = false; // lock immediately to avoid duplicate triggers while awaiting
-  els.status.textContent = 'מחפש קו...';
-  els.result.innerHTML = `<div id="idleHint">זוהה ברקוד — מחפש נתונים בזמן אמת...</div>`;
-  const { line, debug, freshness } = await lookupLineForBarcode(rawValue);
-  scanning = true; // re-allow announceLine/announceUnmapped to set state
-  if(line) announceLine(line, rawValue, freshness);
-  else announceUnmapped(rawValue, debug);
-}
-
-(function(){
-  const el = document.getElementById('stopInput');
-  try{ const v = localStorage.getItem('stopCode'); if(v) el.value = v; }catch(e){}
-  el.addEventListener('input', () => { try{ localStorage.setItem('stopCode', el.value.replace(/\D/g,'')); }catch(e){} });
-})();
-
-els.btnRescan.addEventListener('click', () => {
-  scanning = true;
-  els.result.innerHTML = `<div id="idleHint">כוון את המצלמה לברקוד ליד דלת האוטובוס</div>`;
-  els.status.textContent = 'סורק...';
-});
-
-els.btnSpeak.addEventListener('click', () => {
-  if(lastAnnouncement) speak(lastAnnouncement);
-});
-
-async function startCamera(){
+function setErr(m){ $('err').textContent = m || ''; }
+function setStatus(m){ $('status').textContent = m || ''; }
+async function api(path){
+  const ctrl = new AbortController(); const to = setTimeout(()=>ctrl.abort(), 12000);
   try{
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' } },
-      audio: false
-    });
-    els.video.srcObject = stream;
-    await els.video.play();
-    els.status.textContent = 'סורק...';
-  }catch(err){
-    showError('לא הצלחתי לגשת למצלמה. ודא/י שנתת הרשאת מצלמה לדף הזה, ושהדף נפתח דרך HTTPS (לא כקובץ מקומי).\n\nפרטי שגיאה: ' + err.message);
-  }
+    const r = await fetch(PROXY_BASE + path, { signal: ctrl.signal });
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(to); }
 }
-
-async function initDetector(){
-  if('BarcodeDetector' in window){
-    try{
-      const formats = await BarcodeDetector.getSupportedFormats();
-      detector = new BarcodeDetector({ formats });
-      usingFallback = false;
-      return;
-    }catch(e){ /* fall through to zxing */ }
-  }
-  // fallback: load ZXing from CDN for browsers without native BarcodeDetector
-  usingFallback = true;
-  await loadZXing();
-}
-
-function loadZXing(){
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/zxing-library/0.20.0/index.min.js';
-    s.onload = () => {
-      try{
-        detector = new ZXing.BrowserMultiFormatReader();
-        resolve();
-      }catch(e){ reject(e); }
-    };
-    s.onerror = () => reject(new Error('zxing load failed'));
-    document.head.appendChild(s);
+function loadScript(src){
+  return new Promise((res, rej)=>{
+    const s = document.createElement('script'); s.src = src; s.onload = res;
+    s.onerror = () => rej(new Error('load failed: ' + src)); document.head.appendChild(s);
   });
 }
 
-async function scanLoopNative(){
-  if(scanning && els.video.readyState >= 2){
-    try{
-      const codes = await detector.detect(els.video);
-      if(codes && codes.length > 0){
-        handleDecoded(codes[0].rawValue);
-      }
-    }catch(e){ /* transient detection errors are normal, ignore */ }
-  }
-  requestAnimationFrame(scanLoopNative);
+/* =====================================================================
+   1. STOP DETECTION (GPS) + 4. ARRIVALS
+   ===================================================================== */
+function renderStop(){
+  if(!S.stop){ $('stopName').textContent = 'לא נבחרה תחנה'; $('stopMeta').textContent = ''; return; }
+  $('stopName').textContent = S.stop.name || ('תחנה ' + S.stop.code);
+  const parts = ['קוד ' + S.stop.code];
+  if(S.stop.dist_m != null) parts.push(`כ-${S.stop.dist_m} מ׳ ממך`);
+  $('stopMeta').textContent = parts.join(' · ');
 }
 
-function scanLoopZXing(){
-  if(!scanning){ setTimeout(scanLoopZXing, 300); return; }
-  const ctx = els.canvas.getContext('2d');
-  els.canvas.width = els.video.videoWidth;
-  els.canvas.height = els.video.videoHeight;
-  if(els.canvas.width === 0){ setTimeout(scanLoopZXing, 300); return; }
-  ctx.drawImage(els.video, 0, 0);
-  els.canvas.toBlob(async (blob) => {
+function renderNearList(){
+  const box = $('nearList'); box.innerHTML = '';
+  S.nearby.forEach(st => {
+    const b = document.createElement('button'); b.className = 'pick';
+    b.innerHTML = `${st.name.replace(/</g,'&lt;')}<small>קוד ${st.code} · ${st.dist_m} מ׳</small>`;
+    b.addEventListener('click', () => { selectStop(st); $('stopPicker').classList.remove('open'); });
+    box.appendChild(b);
+  });
+}
+
+async function locate(){
+  setErr(''); setStatus('מאתר מיקום…');
+  $('stopName').textContent = 'מאתר תחנה…';
+  if(!navigator.geolocation){ setErr('הדפדפן לא תומך באיתור מיקום. הקלד מספר תחנה.'); $('stopPicker').classList.add('open'); return; }
+  navigator.geolocation.getCurrentPosition(async pos => {
     try{
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = async () => {
-        try{
-          const result = await detector.decodeFromImageElement(img);
-          if(result) handleDecoded(result.getText());
-        }catch(e){ /* no code found this frame, normal */ }
-        URL.revokeObjectURL(url);
-        setTimeout(scanLoopZXing, 350);
-      };
-      img.src = url;
+      const { latitude:lat, longitude:lon, accuracy } = pos.coords;
+      const d = await api(`/nearest?lat=${lat}&lon=${lon}&n=5`);
+      S.nearby = d.stops || [];
+      renderNearList();
+      if(!S.nearby.length) throw new Error('לא נמצאו תחנות קרובות');
+      await selectStop(S.nearby[0]);
+      if(accuracy > 80) setStatus(`דיוק המיקום נמוך (±${Math.round(accuracy)} מ׳). ודא שזו התחנה הנכונה, או החלף.`);
+      else setStatus('נבחרה התחנה הקרובה ביותר. אם אתה בצד השני של הכביש, לחץ "החלף תחנה".');
     }catch(e){
-      setTimeout(scanLoopZXing, 350);
+      setErr('לא הצלחתי לאתר תחנה: ' + e.message + '. אפשר להקליד מספר תחנה.');
+      $('stopPicker').classList.add('open');
+      const last = store('lastStop'); if(last){ try{ await selectStop(JSON.parse(last)); }catch(_){} }
     }
-  }, 'image/png');
+  }, err => {
+    setErr('אין גישה למיקום (' + err.message + '). הקלד מספר תחנה או אשר מיקום בהגדרות הדפדפן.');
+    $('stopName').textContent = 'לא נבחרה תחנה';
+    $('stopPicker').classList.add('open');
+    const last = store('lastStop'); if(last){ try{ selectStop(JSON.parse(last)); }catch(_){} }
+  }, { enableHighAccuracy:true, timeout:15000, maximumAge:10000 });
 }
 
-(async function main(){
-  await startCamera();
+async function selectStop(st){
+  S.stop = { code:String(st.code), name:st.name || '', dist_m: st.dist_m };
+  store('lastStop', JSON.stringify(S.stop));
+  renderStop();
+  await refreshArrivals();
+}
+
+async function refreshArrivals(){
+  if(!S.stop) return;
+  setErr('');
   try{
-    await initDetector();
+    const d = await api('/stop/' + S.stop.code);
+    S.visits = d.visits || [];
+    S.fetchedAt = Date.now();
+    if(d.server_epoch) S.skew = d.server_epoch * 1000 - Date.now();
+    if(d.stop_name && !S.stop.name){ S.stop.name = d.stop_name; renderStop(); }
+    setStatus('עודכן ' + new Date().toLocaleTimeString('he-IL', {hour:'2-digit', minute:'2-digit', second:'2-digit'}));
   }catch(e){
-    showError('לא הצלחתי לטעון את מנוע סריקת הברקודים. בדוק/י חיבור לאינטרנט ונסה/י לרענן.');
+    setErr('שגיאה בקבלת נתוני התחנה (' + e.message + '). מציג את המידע האחרון שהתקבל.');
+  }
+  renderArrivals();
+}
+
+function upcoming(){
+  const now = nowAdj();
+  return S.visits
+    .map(v => ({ ...v, t: parseEta(v.eta) }))
+    .filter(v => !isNaN(v.t) && v.t > now - 90*1000)
+    .sort((a,b) => a.t - b.t);
+}
+
+function renderArrivals(){
+  const list = upcoming();
+  const box = $('arrivals'); box.innerHTML = '';
+  const tgt = S.target;
+  if(!S.stop){ box.innerHTML = '<div class="panel">בחר תחנה כדי לראות הגעות.</div>'; }
+  else if(!list.length){ box.innerHTML = '<div class="panel">אין כרגע אוטובוסים צפויים לתחנה הזו.</div>'; }
+  list.slice(0,3).forEach(v => {
+    const min = Math.round((v.t - nowAdj())/60000);
+    const mine = tgt && String(v.line).trim() === tgt;
+    const div = document.createElement('div'); div.className = 'card' + (mine ? ' mine' : '');
+    div.setAttribute('aria-label', `קו ${v.line}, ${minutesLabel(min)}${mine ? ', הקו שלך' : ''}`);
+    div.innerHTML = `<div class="num">${String(v.line).replace(/</g,'&lt;')}</div>
+      <div><div class="eta">${minutesLabel(min)}</div>${mine ? '<div class="sub">הקו שלך</div>' : ''}</div>`;
+    box.appendChild(div);
+  });
+  // my line banner
+  const my = $('myLine');
+  if(tgt && S.stop){
+    const hit = list.find(v => String(v.line).trim() === tgt);
+    my.style.display = 'block';
+    if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${minutesLabel(min)}`; }
+    else { my.className = 'no'; my.textContent = `הקו שלך (${tgt}) לא ברשימת ההגעות הקרובות`; }
+  } else my.style.display = 'none';
+}
+
+function arrivalsSpeech(){
+  const list = upcoming().slice(0,3);
+  if(!S.stop) return 'לא נבחרה תחנה';
+  let msg = (S.stop.name ? 'תחנה ' + S.stop.name + '. ' : '');
+  if(!list.length) return msg + 'אין כרגע אוטובוסים צפויים.';
+  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}`).join('. ');
+  if(S.target){
+    const hit = upcoming().find(v => String(v.line).trim() === S.target);
+    msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${minutesLabel(Math.round((hit.t - nowAdj())/60000))}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
+  }
+  return msg;
+}
+
+/* =====================================================================
+   2. TARGET LINE
+   ===================================================================== */
+function setTarget(v){
+  S.target = String(v || '').trim();
+  store('targetLine', S.target);
+  renderArrivals();
+}
+
+/* =====================================================================
+   5. IDENTIFICATION MODE (barcode / line number via camera)
+   ===================================================================== */
+const ID = { mode:'barcode', stream:null, running:false, timer:null, lock:0, lastCode:'', lastCodeAt:0,
+             detector:null, usingZX:false, worker:null, ocrBusy:false, hist:[], said:{}, drawn:[], drawnAt:0 };
+
+function setBanner(text, cls){ const b = $('identBanner'); b.textContent = text; b.className = cls || ''; }
+
+async function openIdent(mode){
+  $('home').classList.remove('active'); $('ident').classList.add('active');
+  const tok = ID.tok = (ID.tok || 0) + 1;
+  await startCamera();
+  if(ID.tok === tok) setMode(mode || ID.mode);     // a tab tapped meanwhile wins
+}
+function closeIdent(){
+  stopLoops(); stopCamera();
+  $('ident').classList.remove('active'); $('home').classList.add('active');
+  refreshArrivals();
+}
+async function startCamera(){
+  stopCamera();
+  try{
+    ID.stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1920 }, height:{ ideal:1080 } }, audio:false });
+    $('video').srcObject = ID.stream; await $('video').play();
+    const track = ID.stream.getVideoTracks()[0];
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    const z = $('zoom');
+    if(caps.zoom){
+      z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1; z.value = caps.zoom.min;
+      $('zoomRow').style.display = 'flex';
+    } else $('zoomRow').style.display = 'none';
+  }catch(e){
+    setBanner('אין גישה למצלמה. אשר הרשאת מצלמה לדף (וודא שהוא נפתח ב-HTTPS).', 'no');
+    throw e;
+  }
+}
+function stopCamera(){
+  if(ID.stream){ ID.stream.getTracks().forEach(t => t.stop()); ID.stream = null; }
+}
+function applyZoom(v){
+  try{
+    const track = ID.stream && ID.stream.getVideoTracks()[0];
+    if(track && track.getCapabilities && track.getCapabilities().zoom) track.applyConstraints({ advanced:[{ zoom:Number(v) }] });
+  }catch(e){}
+}
+function stopLoops(){ ID.running = false; clearTimeout(ID.timer); clearOverlay(); }
+
+function setMode(mode){
+  ID.tok = (ID.tok || 0) + 1;
+  stopLoops(); ID.mode = mode;
+  $('tabBarcode').classList.toggle('on', mode === 'barcode');
+  $('tabNumber').classList.toggle('on', mode === 'number');
+  $('tabBarcode').setAttribute('aria-pressed', mode === 'barcode');
+  $('tabNumber').setAttribute('aria-pressed', mode === 'number');
+  $('seen').textContent = '';
+  ID.hist = []; ID.said = {};
+  const z = $('zoom');
+  if(mode === 'barcode'){
+    if($('zoomRow').style.display !== 'none'){ z.value = z.min; applyZoom(z.value); }
+    $('identHint').textContent = 'כוון את המצלמה לברקוד שליד הדלת של האוטובוס.';
+    setBanner('מחפש ברקוד…'); speak('מצב ברקוד. כוון את המצלמה לברקוד ליד הדלת');
+    startBarcode();
+  } else {
+    if($('zoomRow').style.display !== 'none'){ z.value = Math.min(Number(z.max), Math.max(Number(z.min), 2)); applyZoom(z.value); }
+    $('identHint').textContent = 'כשהאוטובוס מתקרב, כוון את המצלמה אל שלט הקו בחזית. הזיהוי איטי (בערך פעם בשנייה-שתיים) ואינו מושלם. אם יש ספק, שאל את הנהג.';
+    setBanner('טוען מנוע זיהוי…'); speak('מצב מספר קו. כוון את המצלמה אל האוטובוס המתקרב');
+    startNumber();
+  }
+}
+
+/* ---------- overlay drawing ---------- */
+function overlayCtx(){
+  const o = $('overlay'), v = $('video');
+  const w = v.videoWidth || 640, h = v.videoHeight || 480;
+  if(o.width !== w || o.height !== h){ o.width = w; o.height = h; }
+  return o.getContext('2d');
+}
+function clearOverlay(){ const o = $('overlay'); o.getContext('2d').clearRect(0,0,o.width,o.height); ID.drawn = []; }
+function drawBoxes(boxes){
+  const ctx = overlayCtx(); const o = $('overlay');
+  ctx.clearRect(0,0,o.width,o.height);
+  const k = o.width / 1000;
+  boxes.forEach(b => {
+    const col = b.cls === 'target' ? '#2ecc71' : b.cls === 'cand' ? '#ffb020' : '#999';
+    ctx.lineWidth = (b.cls === 'target' ? 8 : 4) * k; ctx.strokeStyle = col;
+    ctx.strokeRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+    const label = b.cls === 'target' ? `✓ ${b.num}` : b.cls === 'cand' ? `${b.num}` : `${b.num}?`;
+    ctx.direction = 'ltr'; ctx.textAlign = 'left';
+    ctx.font = `bold ${Math.round(34*k)}px system-ui,Arial`; ctx.textBaseline = 'bottom';
+    const tw = ctx.measureText(label).width + 16*k;
+    ctx.fillStyle = col; ctx.fillRect(b.x0, Math.max(0, b.y0 - 44*k), tw, 44*k);
+    ctx.fillStyle = '#000'; ctx.fillText(label, b.x0 + 8*k, Math.max(44*k, b.y0) - 4*k);
+  });
+  ID.drawn = boxes; ID.drawnAt = Date.now();
+}
+
+/* ---------- barcode mode ---------- */
+function extractVehicleId(raw){
+  const d = digitsOf(raw);
+  if(d.length >= 9) return d.slice(1, 9);
+  return d || null;
+}
+async function initBarcode(){
+  if(ID.detector) return;
+  if('BarcodeDetector' in window){
+    try{ const f = await BarcodeDetector.getSupportedFormats(); if(f && f.length){ ID.detector = new BarcodeDetector({ formats: f }); ID.usingZX = false; return; } }catch(e){}
+  }
+  await loadScript(ZXING_SRC);
+  ID.detector = new ZXing.BrowserMultiFormatReader(); ID.usingZX = true;
+}
+async function startBarcode(){
+  try{ await initBarcode(); }catch(e){ setBanner('לא הצלחתי לטעון את מנוע הברקודים. בדוק חיבור לאינטרנט.', 'no'); return; }
+  ID.running = true;
+  const tick = async () => {
+    if(!ID.running || ID.mode !== 'barcode') return;
+    const v = $('video');
+    try{
+      if(v.readyState >= 2 && Date.now() > ID.lock){
+        let raw = null;
+        if(!ID.usingZX){
+          const codes = await ID.detector.detect(v); if(codes && codes.length) raw = codes[0].rawValue;
+        } else {
+          const c = $('cap'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+          const blob = await new Promise(r => c.toBlob(r, 'image/png')); const url = URL.createObjectURL(blob);
+          try{ const img = new Image(); img.src = url; await img.decode(); const r = await ID.detector.decodeFromImageElement(img); if(r) raw = r.getText(); }
+          catch(e){} finally { URL.revokeObjectURL(url); }
+        }
+        if(raw && (raw !== ID.lastCode || Date.now() - ID.lastCodeAt > 10000)){
+          ID.lastCode = raw; ID.lastCodeAt = Date.now(); ID.lock = Date.now() + 4000;
+          await onBarcode(raw);
+        }
+      }
+    }catch(e){}
+    ID.timer = setTimeout(tick, 250);
+  };
+  tick();
+}
+
+function announceLine(line, extra){
+  const mine = S.target && String(line).trim() === S.target;
+  let msg, cls;
+  if(mine){ msg = `✓ קו ${line} — זה הקו שלך`; cls = 'ok'; buzz([200,100,200]); }
+  else if(S.target){ msg = `קו ${line} — לא הקו שלך (חיפשת ${S.target})`; cls = 'no'; buzz(400); }
+  else { msg = `קו ${line}`; cls = ''; buzz(150); }
+  setBanner(msg + (extra ? `\n${extra}` : ''), cls);
+  speak(msg.replace('✓ ', '') + (extra ? '. ' + extra : ''));
+}
+
+async function onBarcode(raw){
+  const vid = extractVehicleId(raw);
+  if(!vid){ setBanner('הברקוד נסרק אבל לא נמצא בו מספר רכב', 'warn'); speak('לא נמצא מספר רכב בברקוד'); return; }
+  setBanner('מחפש את הרכב ' + vid + '…');
+  if(S.stop && Date.now() - S.fetchedAt > 20000) await refreshArrivals();
+  const nz = x => String(x||'').replace(/^0+/, '');
+  const hit = S.visits.find(v => nz(v.vehicle) === nz(vid));
+  if(hit){
+    const age = hit.recorded_at ? Date.now() + S.skew - Date.parse(hit.recorded_at) : 0;
+    announceLine(String(hit.line).trim(), age > STALE_MS ? `שים לב: המידע לא עדכני (לפני ${Math.round(age/60000)} דקות)` : '');
     return;
   }
-  if(usingFallback) scanLoopZXing();
-  else scanLoopNative();
+  // fallback: open-data Stride (may lag, not tied to this stop)
+  try{
+    const r = await fetch(`${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vid}&order_by=recorded_at_time+desc&limit=1&get_count=false`);
+    const d = await r.json(); const loc = Array.isArray(d) ? d[0] : null;
+    if(loc && loc.siri_route__line_ref != null){
+      const ageMin = loc.recorded_at_time ? Math.round((Date.now() - Date.parse(loc.recorded_at_time))/60000) : null;
+      announceLine(String(loc.siri_route__line_ref), `לא בטוח: הרכב לא ברשימת התחנה${ageMin != null ? `, והמידע מלפני ${ageMin} דקות` : ''}`);
+      return;
+    }
+  }catch(e){}
+  setBanner(`הרכב ${vid} לא נמצא ברשימת התחנה`, 'warn'); speak('הרכב לא נמצא ברשימת האוטובוסים של התחנה');
+}
+
+/* ===== LED dot-matrix sign finder: bright dots -> merged strokes -> crops for OCR ===== */
+const _wc = document.createElement('canvas');
+function ledCandidates(src, srcW, srcH, s, maxCands){
+  const W = Math.max(40, Math.round(srcW * s)), H = Math.max(30, Math.round(srcH * s));
+  _wc.width = W; _wc.height = H;
+  const ctx = _wc.getContext('2d', { willReadFrequently:true });
+  ctx.drawImage(src, 0, 0, W, H);
+  const px = ctx.getImageData(0, 0, W, H).data;
+  const N = W * H, g = new Uint8Array(N);
+  for(let i = 0, j = 0; i < N; i++, j += 4) g[i] = (px[j]*77 + px[j+1]*150 + px[j+2]*29) >> 8;
+  // integral image of gray
+  const iw = W + 1, I = new Int32Array(iw * (H + 1));
+  for(let y = 0; y < H; y++){ let row = 0; for(let x = 0; x < W; x++){ row += g[y*W + x]; I[(y+1)*iw + x+1] = I[y*iw + x+1] + row; } }
+  const HW = 7, mask = new Uint8Array(N);
+  for(let y = 0; y < H; y++){
+    const y0 = Math.max(0, y-HW), y1 = Math.min(H-1, y+HW);
+    for(let x = 0; x < W; x++){
+      const v = g[y*W + x]; if(v < 70) continue;
+      const x0 = Math.max(0, x-HW), x1 = Math.min(W-1, x+HW);
+      const sum = I[(y1+1)*iw + x1+1] - I[y0*iw + x1+1] - I[(y1+1)*iw + x0] + I[y0*iw + x0];
+      if(v - sum / ((x1-x0+1)*(y1-y0+1)) > 28) mask[y*W + x] = 1;
+    }
+  }
+  // dilate the bright-dot mask a little so dots of one stroke join
+  // dot size = median horizontal run of lit pixels (short runs only); dilation joins neighbouring dots
+  const hist = new Int32Array(41); let nruns = 0;
+  for(let y = 0; y < H; y++){
+    let run = 0;
+    for(let x = 0; x <= W; x++){
+      if(x < W && mask[y*W + x]) run++;
+      else { if(run >= 2 && run <= 40){ hist[run]++; nruns++; } run = 0; }
+    }
+  }
+  if(nruns < 20) return [];
+  let acc = 0, med = 2; for(let r = 2; r <= 40; r++){ acc += hist[r]; if(acc >= nruns / 2){ med = r; break; } }
+  const rd = Math.max(1, Math.min(10, Math.round((ledCandidates.rdFactor || 0.9) * med)));
+  // keep only blob-like pixels: darker than the pixel on at least 2 of 4 sides at distance d (kills straight bright edges)
+  const dd = Math.max(3, Math.round(med * 1.1));
+  for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){
+    const i = y*W + x; if(!mask[i]) continue;
+    const v = g[i]; let c = 0;
+    if(x - dd < 0 || v - g[i - dd] > 40) c++;
+    if(x + dd >= W || v - g[i + dd] > 40) c++;
+    if(y - dd < 0 || v - g[i - dd*W] > 40) c++;
+    if(y + dd >= H || v - g[i + dd*W] > 40) c++;
+    if(c < 2) mask[i] = 2;            // mark for removal (keep original value for run statistics above)
+  }
+  for(let i = 0; i < N; i++) mask[i] = mask[i] === 1 ? 1 : 0;
+  const M = new Int32Array(iw * (H + 1));
+  for(let y = 0; y < H; y++){ let row = 0; for(let x = 0; x < W; x++){ row += mask[y*W + x]; M[(y+1)*iw + x+1] = M[y*iw + x+1] + row; } }
+  const dil = new Uint8Array(N);
+  for(let y = 0; y < H; y++){
+    const y0 = Math.max(0, y-rd), y1 = Math.min(H-1, y+rd);
+    for(let x = 0; x < W; x++){
+      const x0 = Math.max(0, x-rd), x1 = Math.min(W-1, x+rd);
+      if(M[(y1+1)*iw + x1+1] - M[y0*iw + x1+1] - M[(y1+1)*iw + x0] + M[y0*iw + x0] > 0) dil[y*W + x] = 1;
+    }
+  }
+  // character-like connected components
+  const lab2 = new Int32Array(N), chars = []; const stack = [];
+  for(let p = 0; p < N; p++){
+    if(!dil[p] || lab2[p]) continue;
+    let x0 = W, y0 = H, x1 = 0, y1 = 0, area = 0; stack.length = 0; stack.push(p); lab2[p] = 1;
+    while(stack.length){
+      const q = stack.pop(); area++; const qx = q % W, qy = (q / W) | 0;
+      if(qx < x0) x0 = qx; if(qx > x1) x1 = qx; if(qy < y0) y0 = qy; if(qy > y1) y1 = qy;
+      if(qx > 0 && dil[q-1] && !lab2[q-1]){ lab2[q-1] = 1; stack.push(q-1); }
+      if(qx < W-1 && dil[q+1] && !lab2[q+1]){ lab2[q+1] = 1; stack.push(q+1); }
+      if(qy > 0 && dil[q-W] && !lab2[q-W]){ lab2[q-W] = 1; stack.push(q-W); }
+      if(qy < H-1 && dil[q+W] && !lab2[q+W]){ lab2[q+W] = 1; stack.push(q+W); }
+    }
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, fill = area / (w * h);
+    if(h < 10 || h > H * 0.4 || w / h > 6 || w / h < 0.12 || fill < 0.12 || fill > 0.9) continue;
+    chars.push({ x0, y0, x1, y1, w, h, cy: (y0 + y1) / 2 });
+  }
+  // group neighbouring characters of similar height into lines
+  chars.sort((a, b) => a.x0 - b.x0);
+  const lines = [];
+  for(const c of chars){
+    let L = null;
+    for(const l of lines){
+      const last = l.chars[l.chars.length - 1];
+      if(Math.abs(c.cy - last.cy) < 0.4 * last.h && c.h / last.h > 0.7 && c.h / last.h < 1.4 && c.x0 - last.x1 < 1.3 * last.h){ L = l; break; }
+    }
+    if(L) L.chars.push(c); else lines.push({ chars:[c] });
+  }
+  const comps = lines.map(l => {
+    const x0 = Math.min(...l.chars.map(c => c.x0)), x1 = Math.max(...l.chars.map(c => c.x1));
+    const y0 = Math.min(...l.chars.map(c => c.y0)), y1 = Math.max(...l.chars.map(c => c.y1));
+    // mean brightness of the ring around the blob: LED digits sit on a dark panel
+    const e = Math.round(0.5 * (y1 - y0 + 1));
+    const bx0 = Math.max(0, x0 - e), by0 = Math.max(0, y0 - e), bx1 = Math.min(W - 1, x1 + e), by1 = Math.min(H - 1, y1 + e);
+    const box = (a, b, c, d) => I[(d+1)*iw + c+1] - I[b*iw + c+1] - I[(d+1)*iw + a] + I[b*iw + a];
+    const outer = box(bx0, by0, bx1, by1), inner = box(x0, y0, x1, y1);
+    const ringN = (bx1-bx0+1)*(by1-by0+1) - (x1-x0+1)*(y1-y0+1);
+    const ring = ringN > 0 ? (outer - inner) / ringN : 255;
+    return { x0, y0, x1, y1, w:x1-x0+1, h:y1-y0+1, nd:l.chars.length, ring };
+  });
+  comps.sort((a, b) => ((a.ring < 125) ? 0 : 1) - ((b.ring < 125) ? 0 : 1) || b.nd - a.nd);
+  return comps.slice(0, maxCands || 3).map(c => {
+    const pad = Math.max(2, Math.round(c.h * 0.25));
+    const cw = c.w + 2*pad, ch = c.h + 2*pad;
+    const k = 56 / ch; const out = document.createElement('canvas');
+    out.width = Math.max(8, Math.round(cw * k)); out.height = 56;
+    const octx = out.getContext('2d');
+    const tmp = document.createElement('canvas'); tmp.width = cw; tmp.height = ch;
+    const tctx = tmp.getContext('2d'); const id = tctx.createImageData(cw, ch);
+    for(let y = 0; y < ch; y++) for(let x = 0; x < cw; x++){
+      const sx = c.x0 - pad + x, sy = c.y0 - pad + y; let on = 0;
+      if(sx >= 0 && sx < W && sy >= 0 && sy < H) on = dil[sy*W + sx];
+      const o = (y*cw + x) * 4; const val = on ? 0 : 255; id.data[o] = id.data[o+1] = id.data[o+2] = val; id.data[o+3] = 255;
+    }
+    tctx.putImageData(id, 0, 0);
+    octx.imageSmoothingEnabled = true; octx.fillStyle = '#fff'; octx.fillRect(0, 0, out.width, out.height);
+    octx.drawImage(tmp, 0, 0, out.width, out.height);
+    return { crop: out, x0: c.x0 / s, y0: c.y0 / s, x1: (c.x1 + 1) / s, y1: (c.y1 + 1) / s, nd: c.nd };
+  });
+}
+
+/* ---------- number mode (OCR of the line number on the bus) ---------- */
+async function initOcr(){
+  if(ID.worker) return;
+  await loadScript(TESS_SRC);
+  const opts = window.TESS_OPTS || {};
+  ID.worker = await Tesseract.createWorker('eng', 1, opts);
+  await ID.worker.setParameters({
+    tessedit_char_whitelist:'0123456789',
+    tessedit_pageseg_mode: '8',
+    user_defined_dpi:'150'
+  });
+}
+
+function candidateSet(){
+  const s = new Set();
+  upcoming().forEach(v => { const d = digitsOf(v.line); if(d) s.add(d); });
+  return s;
+}
+
+async function startNumber(){
+  try{ await initOcr(); }
+  catch(e){ setBanner('לא הצלחתי לטעון את מנוע זיהוי המספרים. בדוק חיבור לאינטרנט.', 'no'); return; }
+  setBanner(S.target ? `מחפש קו ${S.target}…` : 'מחפש מספרי קו…');
+  ID.running = true; ID.hist = [];
+  const loop = async () => {
+    if(!ID.running || ID.mode !== 'number') return;
+    const t0 = Date.now();
+    try{ await ocrOnce(); }catch(e){ console.warn('ocr', e); }
+    ID.timer = setTimeout(loop, Math.max(100, 700 - (Date.now() - t0)));
+  };
+  loop();
+}
+
+const LED_FACTORS = [0.5, 0.35, 0.8];
+function readDigits(text){ const t = (text || '').trim(); return /^\d{1,4}$/.test(t) ? t : ''; }
+
+async function ocrOnce(){
+  const v = $('video'); if(v.readyState < 2 || !v.videoWidth) return;
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const found = {};
+  const add = (num, conf, x0, y0, x1, y1) => {
+    if(!num || conf < (window.OCR_MIN_CONF ?? 30)) return;
+    if(!found[num] || conf > found[num].conf) found[num] = { num, conf, x0, y0, x1, y1 };
+  };
+  const frameNo = ID.frameNo = (ID.frameNo || 0) + 1;
+
+  // pass 1: LED dot-matrix signs (bright dots on a dark panel), 3 zoom levels
+  ledCandidates.rdFactor = LED_FACTORS[frameNo % LED_FACTORS.length];
+  await ID.worker.setParameters({ tessedit_pageseg_mode:'8' });
+  for(const s of [1, 0.5, 0.25]){
+    const cands = ledCandidates(v, vw, vh, s, 3);
+    for(const c of cands){
+      const { data } = await ID.worker.recognize(c.crop);
+      add(readDigits(data.text), data.confidence, c.x0, c.y0, c.x1, c.y1);
+    }
+    if(!ID.running) return;
+  }
+  // pass 2 (every 4th frame): ordinary printed / LCD numbers on the whole frame
+  if(frameNo % 4 === 0){
+    const c = $('cap'); const scale = Math.min(1, 1600 / vw);
+    c.width = Math.round(vw * scale); c.height = Math.round(vh * scale);
+    const ctx = c.getContext('2d', { willReadFrequently:true });
+    ctx.filter = 'grayscale(1) contrast(1.5)'; ctx.drawImage(v, 0, 0, c.width, c.height); ctx.filter = 'none';
+    await ID.worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT });
+    const { data } = await ID.worker.recognize(c);
+    (data.words || []).forEach(w => {
+      const t = (w.text || '').trim(); if(!/^\d{1,4}$/.test(t)) return;
+      add(t, w.confidence, w.bbox.x0 / scale, w.bbox.y0 / scale, w.bbox.x1 / scale, w.bbox.y1 / scale);
+    });
+  }
+  ID.hist.push(found); if(ID.hist.length > 6) ID.hist.shift();
+
+  const count = n => ID.hist.reduce((a, f) => a + (f[n] ? 1 : 0), 0);
+  const cands = candidateSet(); const tgt = digitsOf(S.target);
+  const boxes = []; const confirmed = [];
+  Object.values(found).forEach(f => {
+    const n = count(f.num);
+    const cls = (tgt && f.num === tgt) ? 'target' : cands.has(f.num) ? 'cand' : 'other';
+    const need = cls === 'other' ? 3 : 2;
+    if(cls === 'other' && n < 2) return;          // do not even draw one-off junk
+    boxes.push({ ...f, cls });
+    if(n >= need) confirmed.push({ ...f, cls, n });
+  });
+  drawBoxes(boxes);
+
+  const now = Date.now();
+  const target = confirmed.find(f => f.cls === 'target');
+  const names = confirmed.map(f => f.num);
+  $('seen').textContent = names.length ? 'רואה: ' + names.join(', ') : '';
+  if(target){
+    setBanner(`✓ זה קו ${target.num} — האוטובוס שלך`, 'ok');
+    if(!ID.said['t'+target.num] || now - ID.said['t'+target.num] > 8000){
+      ID.said['t'+target.num] = now; buzz([250,100,250,100,250]); speak(`זה קו ${target.num}. האוטובוס שלך`);
+    }
+  } else if(confirmed.length){
+    setBanner(S.target ? `רואה קו ${names.join(', ')} — לא הקו שלך (${S.target})` : `רואה קו ${names.join(', ')}`, S.target ? 'no' : '');
+    confirmed.forEach(f => {
+      const k = 'o' + f.num;
+      if(!ID.said[k] || now - ID.said[k] > 10000){
+        ID.said[k] = now; buzz(120);
+        speak(f.cls === 'other' ? `נראה כמו קו ${f.num}, לא בטוח` : `קו ${f.num}`);
+      }
+    });
+  } else {
+    setBanner(S.target ? `מחפש קו ${S.target}…` : 'מחפש מספרי קו…');
+  }
+}
+
+/* =====================================================================
+   WIRING
+   ===================================================================== */
+$('btnLocate').addEventListener('click', locate);
+$('btnPick').addEventListener('click', () => $('stopPicker').classList.toggle('open'));
+$('btnManual').addEventListener('click', () => {
+  const c = digitsOf($('manualStop').value); if(!c) return;
+  selectStop({ code:c, name:'' }); $('stopPicker').classList.remove('open');
+});
+$('manualStop').addEventListener('keydown', e => { if(e.key === 'Enter') $('btnManual').click(); });
+$('targetLine').addEventListener('input', e => setTarget(e.target.value));
+$('btnClearLine').addEventListener('click', () => { $('targetLine').value = ''; setTarget(''); });
+$('btnSpeak').addEventListener('click', () => speak(arrivalsSpeech()));
+$('btnRefresh').addEventListener('click', refreshArrivals);
+$('btnIdent').addEventListener('click', () => openIdent('barcode').catch(()=>{}));
+$('btnBack').addEventListener('click', closeIdent);
+$('tabBarcode').addEventListener('click', () => setMode('barcode'));
+$('tabNumber').addEventListener('click', () => setMode('number'));
+$('zoom').addEventListener('input', e => applyZoom(e.target.value));
+
+setInterval(() => { if(!document.hidden && S.stop) refreshArrivals(); }, REFRESH_MS);
+setInterval(() => { if(!$('home').classList.contains('active')) return; renderArrivals(); }, 20000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden && S.stop) refreshArrivals(); });
+
+(function init(){
+  const t = store('targetLine'); if(t){ $('targetLine').value = t; S.target = t; }
+  locate();
 })();
 </script>
 </body>
