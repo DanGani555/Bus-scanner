@@ -40,6 +40,11 @@
     background:#0b0b0b; color:#fff; text-align:center; min-height:60px; }
   label{ display:block; color:var(--dim); margin-bottom:6px; font-size:18px; }
   #arrivals{ display:flex; flex-direction:column; gap:10px; }
+  #diag{ color:#8a8a8a; font-size:13px; padding:4px 14px 10px; min-height:18px; }
+  .fres{ background:#111; border:2px solid #4da3ff; border-radius:14px; padding:12px 14px; margin-top:8px; font-size:19px; line-height:1.45; }
+  .fres b{ font-size:22px; color:#4da3ff; }
+  .fres small{ display:block; color:var(--dim); font-size:15px; }
+  .fres button{ margin-top:8px; width:100%; }
   .card{ display:flex; align-items:center; gap:16px; background:var(--card); border:2px solid var(--line);
     border-radius:16px; padding:12px 16px; }
   .card .num{ font-size:56px; font-weight:900; min-width:110px; text-align:center; color:var(--accent);
@@ -70,7 +75,8 @@
   #identTop button{ min-height:52px; padding:10px; font-size:18px; }
   #identTop .tab.on{ background:var(--accent); color:#000; }
   #identTop .tab{ background:#222; color:#fff; border:2px solid #444; }
-  #camWrap{ position:relative; background:#111; width:100%; }
+  #camWrap{ position:relative; background:#111; width:100%; overflow:hidden; }
+  #zoomBox{ position:relative; transform-origin:50% 50%; }
   #video{ display:block; width:100%; height:auto; max-height:52dvh; object-fit:contain; background:#000; }
   #overlay{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
   #zoomRow{ display:none; align-items:center; gap:10px; padding:6px 14px; }
@@ -98,7 +104,7 @@
       <button id="btnPick" class="secondary">החלף תחנה</button>
     </div>
     <div id="stopPicker" class="panel" style="margin-top:12px">
-      <div id="nearList" style="display:flex;flex-direction:column;gap:10px"></div>
+      <div id="nearList" style="display:flex;flex-direction:column;gap:10px;max-height:55vh;overflow-y:auto"></div>
       <div>
         <label for="manualStop">או הקלד מספר תחנה (מהשלט)</label>
         <div class="row">
@@ -112,10 +118,12 @@
   <section class="panel" aria-label="הקו שלי">
     <label for="targetLine">הקו שאני מחכה לו (לא חובה)</label>
     <div class="row">
-      <input id="targetLine" type="text" inputmode="numeric" maxlength="4" placeholder="לדוגמה 14" autocomplete="off">
+      <input id="targetLine" type="text" inputmode="text" maxlength="6" placeholder="לדוגמה 14 או 6א" autocomplete="off" autocapitalize="off" spellcheck="false">
       <button id="btnClearLine" class="secondary" style="flex:0 0 100px">נקה</button>
     </div>
     <div id="myLine" style="margin-top:10px;display:none" aria-live="polite"></div>
+    <button id="btnFindLine" class="secondary" style="margin-top:10px;width:100%;display:none">🔎 באיזו תחנה קרובה עוצר הקו?</button>
+    <div id="lineFinder" aria-live="polite" style="margin-top:10px"></div>
   </section>
 
   <section aria-label="הגעות קרובות">
@@ -140,13 +148,14 @@
     <button id="tabNumber" class="tab">מספר קו</button>
   </div>
   <div id="camWrap">
-    <video id="video" playsinline muted autoplay></video>
-    <canvas id="overlay"></canvas>
+    <div id="zoomBox"><video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas></div>
   </div>
-  <div id="zoomRow"><label for="zoom" style="margin:0">זום</label><input id="zoom" type="range"></div>
+  <div id="zoomRow"><label for="zoom" style="margin:0">זום</label><span id="zoomVal" class="sr"></span><input id="zoom" type="range"></div>
   <div id="identBanner" aria-live="assertive">מפעיל מצלמה…</div>
   <div id="seen"></div>
   <div id="identHint"></div>
+  <div id="diag" dir="rtl" aria-hidden="true"></div>
 </main>
 
 <canvas id="cap" style="display:none"></canvas>
@@ -179,6 +188,7 @@ function speak(text){
   $('live').textContent = text;
 }
 function buzz(p){ try{ navigator.vibrate && navigator.vibrate(p); }catch(e){} }
+function normLine(s){ return String(s == null ? '' : s).replace(/[\s'"׳״`’]/g, '').toLowerCase(); }
 function digitsOf(s){ return String(s == null ? '' : s).replace(/\D/g,''); }
 function nowAdj(){ return Date.now() + S.skew; }
 function parseEta(s){
@@ -262,7 +272,12 @@ function renderNearList(){
       + (st.dests && st.dests.length ? `<small>לכיוון: ${st.dests.slice(0,3).join(', ')}</small>` : '');
     b.innerHTML = `${st.name.replace(/</g,'&lt;')}<small>קוד ${st.code} · ${st.dist_m} מ׳${dir}</small>${ln}`;
     b.setAttribute('aria-label', `${st.name}, קוד ${st.code}, ${st.dist_m} מטר${st.dir ? ', ' + st.dir : ''}${st.lines && st.lines.length ? ', קווים ' + st.lines.slice(0,8).join(' ') : ''}${st.dests && st.dests.length ? ', לכיוון ' + st.dests.slice(0,3).join(' ו') : ''}`);
-    b.addEventListener('click', () => { selectStop(st); $('stopPicker').classList.remove('open'); });
+    b.addEventListener('click', () => {
+      store('pinnedStop', JSON.stringify({ code:String(st.code), name:st.name, dist_m:st.dist_m, dir:st.dir }));
+      selectStop(st); $('stopPicker').classList.remove('open');
+      setStatus('נבחרה התחנה ' + st.name + '. לחזרה לבחירה אוטומטית לחץ "אתר תחנה".'); speak('נבחרה התחנה ' + st.name);
+      window.scrollTo({ top:0, behavior:'smooth' });
+    });
     box.appendChild(b);
   });
 }
@@ -274,24 +289,27 @@ async function locate(){
   navigator.geolocation.getCurrentPosition(async pos => {
     try{
       const { latitude:lat, longitude:lon, accuracy } = pos.coords;
-      const d = await api(`/nearest?lat=${lat}&lon=${lon}&n=5`);
+      const d = await api(`/nearest?lat=${lat}&lon=${lon}&n=25`);
       S.nearby = d.stops || [];
       if(!S.nearby.length) throw new Error('לא נמצאו תחנות קרובות');
       S.nearby.forEach(st => { st.dir = compass(lat, lon, st.lat, st.lon); });
       // fetch arrivals of the closest stops so the picker can show their lines
-      await Promise.all(S.nearby.slice(0,4).map(async st => {
-        try{ const r = await api('/stop/' + st.code); st.visits = r.visits || []; st.lines = linesOf(st.visits); st.dests = destsOf(st.visits); }catch(_){ }
+      await Promise.all(S.nearby.slice(0,6).map(async st => {
+        try{ const r = await api('/stop/' + st.code); st.visits = r.visits || []; st.vAt = Date.now(); st.lines = linesOf(st.visits); st.dests = destsOf(st.visits); }catch(_){ }
       }));
       renderNearList();
       // prefer the nearest stop (within 150 m of the closest) where the target line arrives
       let pick = S.nearby[0], byLine = false;
       if(S.target){
-        const c = S.nearby.find(st => st.dist_m <= S.nearby[0].dist_m + 150 && st.lines && st.lines.includes(S.target));
+        const c = S.nearby.find(st => st.dist_m <= S.nearby[0].dist_m + 150 && st.lines && st.lines.some(l => normLine(l) === normLine(S.target)));
         if(c){ pick = c; byLine = true; }
       }
+      let pinnedUsed = false;
+      try{ const pj = store('pinnedStop'); if(pj){ const pn = JSON.parse(pj); const m = S.nearby.find(s => String(s.code) === String(pn.code)); if(m){ pick = m; byLine = false; pinnedUsed = true; } } }catch(_){}
       await selectStop(pick);
       const close = S.nearby.filter(st => st !== pick && Math.abs(st.dist_m - pick.dist_m) < 80);
-      if(byLine && pick !== S.nearby[0]) setStatus(`נבחרה תחנה ${pick.name} (${pick.dir} ממך) כי קו ${S.target} מגיע אליה.`);
+      if(pinnedUsed) setStatus('מוצגת התחנה שבחרת ידנית. לבחירה אוטומטית לחץ "אתר תחנה".');
+      else if(byLine && pick !== S.nearby[0]) setStatus(`נבחרה תחנה ${pick.name} (${pick.dir} ממך) כי קו ${S.target} מגיע אליה.`);
       else if(close.length && !byLine) setStatus('יש תחנה נוספת קרובה, כנראה בצד השני של הכביש. לחץ "החלף תחנה" כדי לראות את הקווים של כל אחת.');
       else if(accuracy > 80) setStatus(`דיוק המיקום נמוך (±${Math.round(accuracy)} מ׳). ודא שזו התחנה הנכונה, או החלף.`);
       else setStatus('נבחרה התחנה הקרובה ביותר. אם אתה בצד השני של הכביש, לחץ "החלף תחנה".');
@@ -333,21 +351,32 @@ async function refreshArrivals(){
 
 function upcoming(){
   const now = nowAdj();
-  return S.visits
+  const all = S.visits
     .map(v => ({ ...v, t: parseEta(v.eta) }))
     .filter(v => !isNaN(v.t) && v.t > now - 90*1000)
     .sort((a,b) => a.t - b.t);
+  // the same trip can be reported twice: keep one entry per trip (prefer the one with the freshest position report)
+  const byTrip = new Map(), out = [];
+  for(const v of all){
+    const key = v.journey ? `${v.line}|${v.journey}` : null;
+    if(!key){ out.push(v); continue; }
+    const prev = byTrip.get(key);
+    if(!prev){ byTrip.set(key, v); out.push(v); continue; }
+    if((parseEta(v.recorded_at) || 0) > (parseEta(prev.recorded_at) || 0)){ out[out.indexOf(prev)] = v; byTrip.set(key, v); }
+  }
+  return out;
 }
 
 function renderArrivals(){
   const list = upcoming();
   const box = $('arrivals'); box.innerHTML = '';
   const tgt = S.target;
+  $('btnFindLine').style.display = tgt ? 'block' : 'none';
   if(!S.stop){ box.innerHTML = '<div class="panel">בחר תחנה כדי לראות הגעות.</div>'; }
   else if(!list.length){ box.innerHTML = '<div class="panel">אין כרגע אוטובוסים צפויים לתחנה הזו.</div>'; }
   list.slice(0,3).forEach(v => {
     const min = Math.round((v.t - nowAdj())/60000);
-    const mine = tgt && String(v.line).trim() === tgt;
+    const mine = tgt && normLine(v.line) === normLine(tgt);
     const div = document.createElement('div'); div.className = 'card' + (mine ? ' mine' : '');
     const vi = verifyInfo(v);
     div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(min)}, ${vi.ok ? 'מאומת' : 'לא מאומת'}${mine ? ', הקו שלך' : ''}`);
@@ -365,7 +394,7 @@ function renderArrivals(){
   // my line banner
   const my = $('myLine');
   if(tgt && S.stop){
-    const hit = list.find(v => String(v.line).trim() === tgt);
+    const hit = list.find(v => normLine(v.line) === normLine(tgt));
     my.style.display = 'block';
     if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${minutesLabel(min)} · ${verifyInfo(hit).ok ? 'מאומת' : 'לא מאומת'}`; }
     else { my.className = 'no'; my.textContent = `הקו שלך (${tgt}) לא ברשימת ההגעות הקרובות`; }
@@ -379,7 +408,7 @@ function arrivalsSpeech(){
   if(!list.length) return msg + 'אין כרגע אוטובוסים צפויים.';
   msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}, ${verifyInfo(v).ok ? 'מאומת' : 'לא מאומת'}`).join('. ');
   if(S.target){
-    const hit = upcoming().find(v => String(v.line).trim() === S.target);
+    const hit = upcoming().find(v => normLine(v.line) === normLine(S.target));
     msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${minutesLabel(Math.round((hit.t - nowAdj())/60000))}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
   }
   return msg;
@@ -389,7 +418,7 @@ function arrivalsSpeech(){
    2. TARGET LINE
    ===================================================================== */
 function setTarget(v){
-  S.target = String(v || '').trim();
+  S.target = String(v || '').trim().slice(0, 6);
   store('targetLine', S.target);
   renderArrivals();
 }
@@ -400,6 +429,7 @@ function setTarget(v){
 const ID = { mode:'barcode', stream:null, running:false, timer:null, lock:0, lastCode:'', lastCodeAt:0,
              detector:null, usingZX:false, worker:null, ocrBusy:false, hist:[], said:{}, drawn:[], drawnAt:0 };
 
+function diag(t){ const d = $('diag'); if(d) d.textContent = t; }
 function setBanner(text, cls){ const b = $('identBanner'); b.textContent = text; b.className = cls || ''; }
 
 async function openIdent(mode){
@@ -421,11 +451,18 @@ async function startCamera(){
     $('video').srcObject = ID.stream; await $('video').play();
     const track = ID.stream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
+    try{ if(caps.focusMode && caps.focusMode.includes('continuous')) await track.applyConstraints({ advanced:[{ focusMode:'continuous' }] }); }catch(_){}
     const z = $('zoom');
     if(caps.zoom){
+      ID.hwZoom = true;
       z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1; z.value = caps.zoom.min;
       $('zoomRow').style.display = 'flex';
-    } else $('zoomRow').style.display = 'none';
+    } else {
+      // no optical/hardware zoom exposed by this browser/camera: fall back to a digital (visual) zoom
+      ID.hwZoom = false; z.min = 1; z.max = 4; z.step = 0.1; z.value = 1;
+      $('zoomRow').style.display = 'flex';
+    }
+    $('zoomBox').style.transform = ''; $('zoomBox').style.transformOrigin = '50% 50%';
   }catch(e){
     setBanner('אין גישה למצלמה. אשר הרשאת מצלמה לדף (וודא שהוא נפתח ב-HTTPS).', 'no');
     throw e;
@@ -437,7 +474,9 @@ function stopCamera(){
 function applyZoom(v){
   try{
     const track = ID.stream && ID.stream.getVideoTracks()[0];
-    if(track && track.getCapabilities && track.getCapabilities().zoom) track.applyConstraints({ advanced:[{ zoom:Number(v) }] });
+    if(ID.hwZoom && track) track.applyConstraints({ advanced:[{ zoom:Number(v) }] });
+    else $('zoomBox').style.transform = `scale(${Number(v)})`;
+    diag(ID.hwZoom ? `זום ${Number(v).toFixed(1)}× (זום של המצלמה)` : `זום ${Number(v).toFixed(1)}× (זום דיגיטלי, לא מוסיף פרטים. גע במסך כדי לבחור לאן להתקרב)`);
   }catch(e){}
 }
 function stopLoops(){ ID.running = false; clearTimeout(ID.timer); clearOverlay(); }
@@ -458,7 +497,7 @@ function setMode(mode){
     setBanner('מחפש ברקוד…'); speak('מצב ברקוד. כוון את המצלמה לברקוד ליד הדלת');
     startBarcode();
   } else {
-    if($('zoomRow').style.display !== 'none'){ z.value = Math.min(Number(z.max), Math.max(Number(z.min), 2)); applyZoom(z.value); }
+    if($('zoomRow').style.display !== 'none'){ z.value = ID.hwZoom ? Math.min(Number(z.max), Math.max(Number(z.min), 2)) : 1; applyZoom(z.value); }
     $('identHint').textContent = 'כשהאוטובוס מתקרב, כוון את המצלמה אל שלט הקו בחזית. הזיהוי איטי (בערך פעם בשנייה-שתיים) ואינו מושלם. אם יש ספק, שאל את הנהג.';
     setBanner('טוען מנוע זיהוי…'); speak('מצב מספר קו. כוון את המצלמה אל האוטובוס המתקרב');
     startNumber();
@@ -506,35 +545,46 @@ async function initBarcode(){
   ID.detector = new ZXing.BrowserMultiFormatReader(); ID.usingZX = true;
 }
 async function startBarcode(){
-  try{ await initBarcode(); }catch(e){ setBanner('לא הצלחתי לטעון את מנוע הברקודים. בדוק חיבור לאינטרנט.', 'no'); return; }
+  diag('טוען מנוע ברקודים…');
+  try{ await initBarcode(); }catch(e){ setBanner('לא הצלחתי לטעון את מנוע הברקודים. בדוק חיבור לאינטרנט.', 'no'); diag('שגיאת טעינה: ' + e.message); return; }
   ID.running = true;
+  const t0 = Date.now(); let frames = 0, errs = 0, lastErr = '';
+  const engine = ID.usingZX ? 'ZXing' : 'מובנה';
+  const zxDecode = async v => {
+    if(!ID.zx){ if(!window.ZXing) await loadScript(ZXING_SRC); ID.zx = new ZXing.BrowserMultiFormatReader(); }
+    const c = $('cap'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+    const blob = await new Promise(r => c.toBlob(r, 'image/png')); const url = URL.createObjectURL(blob);
+    try{ const img = new Image(); img.src = url; await img.decode(); const r = await ID.zx.decodeFromImageElement(img); return r ? r.getText() : null; }
+    catch(e){ return null; } finally { URL.revokeObjectURL(url); }
+  };
   const tick = async () => {
     if(!ID.running || ID.mode !== 'barcode') return;
     const v = $('video');
     try{
       if(v.readyState >= 2 && Date.now() > ID.lock){
+        frames++;
         let raw = null;
         if(!ID.usingZX){
           const codes = await ID.detector.detect(v); if(codes && codes.length) raw = codes[0].rawValue;
-        } else {
-          const c = $('cap'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
-          const blob = await new Promise(r => c.toBlob(r, 'image/png')); const url = URL.createObjectURL(blob);
-          try{ const img = new Image(); img.src = url; await img.decode(); const r = await ID.detector.decodeFromImageElement(img); if(r) raw = r.getText(); }
-          catch(e){} finally { URL.revokeObjectURL(url); }
-        }
+          // native found nothing for a while: also try the ZXing library on every 4th frame
+          if(!raw && Date.now() - t0 > 5000 && frames % 4 === 0) raw = await zxDecode(v);
+        } else raw = await zxDecode(v);
         if(raw && (raw !== ID.lastCode || Date.now() - ID.lastCodeAt > 10000)){
           ID.lastCode = raw; ID.lastCodeAt = Date.now(); ID.lock = Date.now() + 4000;
+          diag('נקרא ברקוד: ' + raw);
           await onBarcode(raw);
+        } else if(!raw){
+          diag(`סורק (${engine}) · ${frames} תמונות · ${v.videoWidth}×${v.videoHeight}${errs ? ' · שגיאות: ' + errs + ' ' + lastErr : ''} · לא נמצא ברקוד`);
         }
       }
-    }catch(e){}
+    }catch(e){ errs++; lastErr = String(e.message || e).slice(0, 60); }
     ID.timer = setTimeout(tick, 250);
   };
   tick();
 }
 
 function announceLine(line, extra){
-  const mine = S.target && String(line).trim() === S.target;
+  const mine = S.target && normLine(line) === normLine(S.target);
   let msg, cls;
   if(mine){ msg = `✓ קו ${line} — זה הקו שלך`; cls = 'ok'; buzz([200,100,200]); }
   else if(S.target){ msg = `קו ${line} — לא הקו שלך (חיפשת ${S.target})`; cls = 'no'; buzz(400); }
@@ -707,14 +757,19 @@ function candidateSet(){
 }
 
 async function startNumber(){
+  diag('טוען מנוע זיהוי (בפעם הראשונה זה יכול לקחת עד חצי דקה)…');
   try{ await initOcr(); }
-  catch(e){ setBanner('לא הצלחתי לטעון את מנוע זיהוי המספרים. בדוק חיבור לאינטרנט.', 'no'); return; }
+  catch(e){ setBanner('לא הצלחתי לטעון את מנוע זיהוי המספרים. בדוק חיבור לאינטרנט.', 'no'); diag('שגיאת טעינה: ' + (e && e.message || e)); return; }
   setBanner(S.target ? `מחפש קו ${S.target}…` : 'מחפש מספרי קו…');
+  if(S.target && /\D/.test(S.target)) $('identHint').textContent += ` שים לב: הזיהוי במצלמה קורא רק ספרות, ולכן לא יבדיל בין קו ${digitsOf(S.target)} לקו ${S.target}.`;
   ID.running = true; ID.hist = [];
+  let nf = 0, ne = 0, le = '';
+  diag('מנוע זיהוי מוכן');
   const loop = async () => {
     if(!ID.running || ID.mode !== 'number') return;
     const t0 = Date.now();
-    try{ await ocrOnce(); }catch(e){ console.warn('ocr', e); }
+    try{ await ocrOnce(); nf++; }catch(e){ console.warn('ocr', e); ne++; le = String(e.message || e).slice(0, 60); }
+    diag(`נותחו ${nf} תמונות · ${Date.now() - t0} מ"ש לתמונה${ne ? ' · שגיאות: ' + ne + ' ' + le : ''}`);
     ID.timer = setTimeout(loop, Math.max(100, 700 - (Date.now() - t0)));
   };
   loop();
@@ -798,11 +853,60 @@ async function ocrOnce(){
 /* =====================================================================
    WIRING
    ===================================================================== */
-$('btnLocate').addEventListener('click', locate);
+
+/* ---------- find the nearest stop where a given line stops, per direction ---------- */
+async function findLine(){
+  const line = S.target;
+  const box = $('lineFinder');
+  if(!line){ box.textContent = 'הקלד קודם את מספר הקו.'; return; }
+  if(!S.nearby.length){ box.textContent = 'עוד לא אותרו תחנות קרובות. לחץ "אתר תחנה" ונסה שוב.'; return; }
+  box.innerHTML = ''; const info = document.createElement('div'); info.className = 'fres'; info.textContent = 'בודק את התחנות הקרובות…'; box.appendChild(info);
+  const stops = S.nearby.slice(0, 25), found = new Map();
+  for(let i = 0; i < stops.length; i += 5){
+    info.textContent = `בודק תחנות ${i + 1}–${Math.min(i + 5, stops.length)} מתוך ${stops.length}…`;
+    await Promise.all(stops.slice(i, i + 5).map(async st => {
+      try{
+        const visits = (st.visits && Date.now() - (st.vAt || 0) < 20000) ? st.visits : ((await api('/stop/' + st.code)).visits || []);
+        st.visits = visits; st.vAt = Date.now();
+        visits.filter(v => normLine(v.line) === normLine(line)).map(v => ({ ...v, t: parseEta(v.eta) })).filter(v => !isNaN(v.t))
+          .sort((a,b) => a.t - b.t).forEach(v => {
+            const key = v.dest || ('כיוון ' + v.direction);
+            const cur = found.get(key);
+            if(!cur || st.dist_m < cur.st.dist_m) found.set(key, { st, v, key });
+          });
+      }catch(_){ }
+    }));
+  }
+  box.innerHTML = '';
+  if(!found.size){
+    const d = document.createElement('div'); d.className = 'fres';
+    d.textContent = `לא נמצאה הגעה של קו ${line} באף אחת מ-${stops.length} התחנות הקרובות. ייתכן שהקו לא צפוי בשעה הקרובה, או שאינו עובר באזור.`;
+    box.appendChild(d); speak(d.textContent); return;
+  }
+  const list = [...found.values()].sort((a,b) => a.st.dist_m - b.st.dist_m);
+  const spoken = [];
+  list.forEach(r => {
+    const min = Math.round((r.v.t - nowAdj()) / 60000);
+    const d = document.createElement('div'); d.className = 'fres';
+    const dirTxt = r.st.dir ? `, ${r.st.dir} ממך` : '';
+    d.innerHTML = `קו <b>${String(line).replace(/</g,'&lt;')}</b> לכיוון <b>${String(r.key).replace(/</g,'&lt;')}</b><br>` +
+      `התחנה הקרובה: <b>${String(r.st.name).replace(/</g,'&lt;')}</b><small>קוד ${r.st.code} · ${r.st.dist_m} מ׳${dirTxt} · האוטובוס הבא ${minutesLabel(min)}</small>`;
+    const b = document.createElement('button'); b.textContent = 'בחר תחנה זו';
+    b.addEventListener('click', () => {
+      store('pinnedStop', JSON.stringify({ code:String(r.st.code), name:r.st.name, dist_m:r.st.dist_m, dir:r.st.dir }));
+      selectStop(r.st); setStatus('נבחרה התחנה ' + r.st.name); speak('נבחרה התחנה ' + r.st.name); window.scrollTo({ top:0, behavior:'smooth' });
+    });
+    d.appendChild(b); box.appendChild(d);
+    spoken.push(`קו ${line} לכיוון ${r.key}: התחנה הקרובה ${r.st.name}, ${r.st.dist_m} מטר${r.st.dir ? ' ' + r.st.dir : ''}, האוטובוס הבא ${minutesLabel(min)}`);
+  });
+  speak(spoken.join('. '));
+}
+$('btnFindLine').addEventListener('click', findLine);
+$('btnLocate').addEventListener('click', () => { store('pinnedStop', ''); locate(); });
 $('btnPick').addEventListener('click', () => $('stopPicker').classList.toggle('open'));
 $('btnManual').addEventListener('click', () => {
   const c = digitsOf($('manualStop').value); if(!c) return;
-  selectStop({ code:c, name:'' }); $('stopPicker').classList.remove('open');
+  store('pinnedStop', JSON.stringify({ code:c })); selectStop({ code:c, name:'' }); $('stopPicker').classList.remove('open');
 });
 $('manualStop').addEventListener('keydown', e => { if(e.key === 'Enter') $('btnManual').click(); });
 $('targetLine').addEventListener('input', e => setTarget(e.target.value));
@@ -814,6 +918,13 @@ $('btnBack').addEventListener('click', closeIdent);
 $('tabBarcode').addEventListener('click', () => setMode('barcode'));
 $('tabNumber').addEventListener('click', () => setMode('number'));
 $('zoom').addEventListener('input', e => applyZoom(e.target.value));
+$('camWrap').addEventListener('click', e => {
+  if(ID.hwZoom) return;            // with a real camera zoom the phone zooms around the centre
+  const r = $('camWrap').getBoundingClientRect();
+  const x = Math.max(0, Math.min(100, (e.clientX - r.left) / r.width * 100));
+  const y = Math.max(0, Math.min(100, (e.clientY - r.top) / r.height * 100));
+  $('zoomBox').style.transformOrigin = `${x}% ${y}%`;
+});
 
 setInterval(() => { if(!document.hidden && S.stop) refreshArrivals(); }, REFRESH_MS);
 setInterval(() => { if(!$('home').classList.contains('active')) return; renderArrivals(); }, 20000);
@@ -824,6 +935,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 4 · אימות זמן · 13.12 14:40</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 9 · ללא כפילויות · 14.12 11:30</div>
 </body>
 </html>
