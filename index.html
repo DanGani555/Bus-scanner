@@ -150,6 +150,10 @@
     <button id="btnRefresh" class="secondary big">⟳ רענן</button>
   </div>
   <button id="btnIdent" class="big">🚌 זיהוי אוטובוס</button>
+  <div class="row" id="capHome" style="margin-top:8px">
+    <button id="btnShareCaps" class="secondary big">📤 שלח תמונות שמורות (0)</button>
+    <button id="btnClearCaps" class="secondary big" style="flex:0 0 70px" aria-label="מחק תמונות שמורות">🗑</button>
+  </div>
 </main>
 
 <!-- ======================= IDENTIFY ======================= -->
@@ -163,7 +167,8 @@
     <div id="zoomBox"><video id="video" playsinline muted autoplay></video>
     <canvas id="overlay"></canvas></div>
   </div>
-  <div id="zoomRow"><label for="zoom" style="margin:0">זום</label><span id="zoomVal" class="sr"></span><input id="zoom" type="range"></div>
+  <div id="zoomRow"><button id="btnTorch" class="secondary" style="display:none;min-height:44px;padding:6px 12px">💡 פנס</button><label for="zoom" style="margin:0">זום</label><span id="zoomVal" class="sr"></span><input id="zoom" type="range"></div>
+  <div id="capRow" style="display:flex;gap:8px;padding:8px 14px"><button id="btnSnap" class="secondary" style="flex:1;min-height:48px">📸 שמור תמונה</button></div>
   <div id="identBanner" aria-live="assertive">מפעיל מצלמה…</div>
   <div id="seen"></div>
   <div id="identHint"></div>
@@ -447,7 +452,7 @@ function setBanner(text, cls){ const b = $('identBanner'); b.textContent = text;
 
 async function openIdent(mode){
   $('home').classList.remove('active'); $('ident').classList.add('active');
-  const tok = ID.tok = (ID.tok || 0) + 1;
+  const tok = ID.tok = (ID.tok || 0) + 1; ID.noReadSaved = 0;
   await startCamera();
   if(ID.tok === tok) setMode(mode || ID.mode);     // a tab tapped meanwhile wins
 }
@@ -465,6 +470,8 @@ async function startCamera(){
     const track = ID.stream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     try{ if(caps.focusMode && caps.focusMode.includes('continuous')) await track.applyConstraints({ advanced:[{ focusMode:'continuous' }] }); }catch(_){}
+    const bt = $('btnTorch'); bt.style.display = caps.torch ? 'inline-block' : 'none'; ID.torch = false;
+    bt.onclick = async () => { try{ ID.torch = !ID.torch; await track.applyConstraints({ advanced:[{ torch:ID.torch }] }); bt.textContent = ID.torch ? '💡 כבה פנס' : '💡 פנס'; }catch(_){ ID.torch = false; } };
     const z = $('zoom');
     if(caps.zoom){
       ID.hwZoom = true;
@@ -506,7 +513,7 @@ function setMode(mode){
   const z = $('zoom');
   if(mode === 'barcode'){
     if($('zoomRow').style.display !== 'none'){ z.value = z.min; applyZoom(z.value); }
-    $('identHint').textContent = 'כוון את המצלמה לברקוד שליד הדלת של האוטובוס.';
+    $('identHint').textContent = 'כוון את המצלמה לברקוד שליד הדלת של האוטובוס. קרב והרחק עד שהוא חד. אם חשוך, הדלק פנס.';
     setBanner('מחפש ברקוד…'); speak('מצב ברקוד. כוון את המצלמה לברקוד ליד הדלת');
     startBarcode();
   } else {
@@ -584,14 +591,16 @@ async function startBarcode(){
         } else raw = await zxDecode(v);
         if(raw && (raw !== ID.lastCode || Date.now() - ID.lastCodeAt > 10000)){
           ID.lastCode = raw; ID.lastCodeAt = Date.now(); ID.lock = Date.now() + 4000;
-          diag('נקרא ברקוד: ' + raw);
+          diag('נקרא ברקוד: ' + raw); try{ navigator.vibrate && navigator.vibrate(60); }catch(_){}
           await onBarcode(raw);
+          saveCapture('barcode', { raw, vehicle: extractVehicleId(raw), result: $('identBanner').textContent });
         } else if(!raw){
+          if(frames > 0 && frames % 70 === 0 && (ID.noReadSaved = (ID.noReadSaved || 0) + 1) <= 4) saveCapture('noread', { frames, note:'סרק זמן ממושך בלי למצוא ברקוד' });
           diag(`סורק (${engine}) · ${frames} תמונות · ${v.videoWidth}×${v.videoHeight}${errs ? ' · שגיאות: ' + errs + ' ' + lastErr : ''} · לא נמצא ברקוד`);
         }
       }
     }catch(e){ errs++; lastErr = String(e.message || e).slice(0, 60); }
-    ID.timer = setTimeout(tick, 250);
+    ID.timer = setTimeout(tick, ID.usingZX ? 250 : 120);
   };
   tick();
 }
@@ -623,8 +632,16 @@ async function onBarcode(raw){
     const r = await fetch(`${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vid}&order_by=recorded_at_time+desc&limit=1&get_count=false`);
     const d = await r.json(); const loc = Array.isArray(d) ? d[0] : null;
     if(loc && loc.siri_route__line_ref != null){
+      // line_ref is an internal route id, NOT the public line number: translate it, and never show it as a line
+      let pub = null;
+      try{ pub = (await api('/route/' + loc.siri_route__line_ref)).line || null; }catch(_){ }
       const ageMin = loc.recorded_at_time ? Math.round((Date.now() - Date.parse(loc.recorded_at_time))/60000) : null;
-      announceLine(String(loc.siri_route__line_ref), `לא בטוח: הרכב לא ברשימת התחנה${ageMin != null ? `, והמידע מלפני ${ageMin} דקות` : ''}`);
+      if(pub){
+        announceLine(String(pub), `לא בטוח: הרכב לא ברשימת התחנה${ageMin != null ? `, והמידע מלפני ${ageMin} דקות` : ''}`);
+        return;
+      }
+      setBanner(`הרכב ${vid} זוהה, אבל אי אפשר לדעת את מספר הקו שלו. אל תסתמך על זה.`, 'warn');
+      speak('הרכב זוהה, אבל אי אפשר לדעת את מספר הקו. אל תסתמך על זה');
       return;
     }
   }catch(e){}
@@ -914,6 +931,58 @@ async function findLine(){
   });
   speak(spoken.join('. '));
 }
+
+/* ---------- local capture log (IndexedDB): frame + scan result, shared on demand ---------- */
+const CAPDB = {
+  db:null,
+  open(){ return new Promise((res, rej) => { if(this.db) return res(this.db);
+    const r = indexedDB.open('busscan-caps', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('caps', { keyPath:'id', autoIncrement:true });
+    r.onsuccess = () => { this.db = r.result; res(this.db); }; r.onerror = () => rej(r.error); }); },
+  async tx(mode, fn){ const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('caps', mode); const out = fn(t.objectStore('caps')); t.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined); t.onerror = () => rej(t.error); }); },
+  async add(rec){ await this.tx('readwrite', s => s.add(rec)); const all = await this.all(); if(all.length > 80){ for(const r of all.slice(0, all.length - 80)) await this.tx('readwrite', s => s.delete(r.id)); } },
+  all(){ return this.tx('readonly', s => s.getAll()); },
+  clear(){ return this.tx('readwrite', s => s.clear()); }
+};
+async function capCount(){ try{ const n = (await CAPDB.all()).length; $('btnShareCaps').textContent = `📤 שלח תמונות שמורות (${n})`; return n; }catch(_){ $('btnShareCaps').style.display = 'none'; return 0; } }
+async function saveCapture(kind, info){
+  try{
+    const v = $('video'); if(!v || !v.videoWidth) return;
+    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+    const meta = Object.assign({ time:new Date().toISOString(), kind, mode:ID.mode, stop:S.stop && S.stop.code, target:S.target || null,
+      video:`${v.videoWidth}x${v.videoHeight}`, zoom: ($('zoom') && $('zoom').value) || null, hwZoom:!!ID.hwZoom, engine: ID.usingZX ? 'zxing' : 'native', version: 11, ua:navigator.userAgent }, info || {});
+    await CAPDB.add({ blob, meta });
+    capCount();
+  }catch(e){ console.warn('capture failed', e); }
+}
+async function shareCaptures(){
+  const all = await CAPDB.all(); if(!all.length){ setStatus('אין תמונות שמורות.'); return; }
+  const files = [];
+  all.forEach((r, i) => {
+    const base = 'busscan_' + r.meta.time.replace(/[:.]/g, '-') + '_' + r.meta.kind;
+    files.push(new File([r.blob], base + '.jpg', { type:'image/jpeg' }));
+    files.push(new File([JSON.stringify(r.meta, null, 1)], base + '.json', { type:'application/json' }));
+  });
+  try{
+    // the share sheet limits the number of files in one go: send in batches of 10 files (5 captures)
+    if(navigator.canShare && navigator.canShare({ files })){ await navigator.share({ files, title:'תמונות סריקה' }); return; }
+    for(let i = 0; i < files.length; i += 10){
+      const part = files.slice(i, i + 10);
+      if(navigator.canShare && navigator.canShare({ files:part })){ await navigator.share({ files:part, title:`תמונות סריקה ${i/10 + 1}` }); }
+      else throw new Error('share unsupported');
+    }
+  }catch(e){
+    if(e && e.name === 'AbortError') return;
+    // fallback: plain downloads (they land in the phone's Downloads folder)
+    files.forEach((f, i) => setTimeout(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }, i * 400));
+    setStatus('השיתוף לא נתמך, הקבצים ירדו לתיקיית ההורדות.');
+  }
+}
+$('btnSnap').addEventListener('click', async () => { await saveCapture('manual', { banner: $('identBanner').textContent, diag: $('diag').textContent }); buzz(80); speak('התמונה נשמרה'); });
+$('btnShareCaps').addEventListener('click', shareCaptures);
+$('btnClearCaps').addEventListener('click', async () => { const n = await capCount(); if(n && confirm(`למחוק ${n} תמונות שמורות?`)){ await CAPDB.clear(); capCount(); } });
+capCount();
 $('btnFindLine').addEventListener('click', findLine);
 /* ---------- every line that stops at the selected stop, with its final destination ---------- */
 const LINES_CACHE = {};
@@ -986,6 +1055,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 10 · כל הקווים בתחנה · 14.12 12:00</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 12 · שמירת תמונות · 14.12 13:00</div>
 </body>
 </html>
