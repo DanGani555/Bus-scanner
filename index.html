@@ -168,6 +168,7 @@
     <canvas id="overlay"></canvas></div>
   </div>
   <div id="zoomRow"><button id="btnTorch" class="secondary" style="display:none;min-height:44px;padding:6px 12px">💡 פנס</button><label for="zoom" style="margin:0">זום</label><span id="zoomVal" class="sr"></span><input id="zoom" type="range"></div>
+  <div style="padding:0 14px"><select id="camSel" aria-label="בחירת מצלמה" style="display:none;width:100%;min-height:48px;font-size:18px;background:#222;color:#fff;border:2px solid #444;border-radius:12px;padding:6px 10px"></select></div>
   <div id="capRow" style="display:flex;gap:8px;padding:8px 14px"><button id="btnSnap" class="secondary" style="flex:1;min-height:48px">📸 שמור תמונה</button></div>
   <div id="identBanner" aria-live="assertive">מפעיל מצלמה…</div>
   <div id="seen"></div>
@@ -192,6 +193,15 @@ const REFRESH_MS = 15000;
 const STALE_MS = 4 * 60 * 1000;
 
 const $ = id => document.getElementById(id);
+function dropEnding(visits, code, name){
+  const c = String(code||'');
+  const nm = (name||'').split(',')[0].trim();
+  return (visits||[]).filter(v=>{
+    if(v.dest_ref && String(v.dest_ref)===c) return false;
+    if(!v.dest_ref && nm && v.dest && v.dest.split(',')[0].trim()===nm) return false;
+    return true;
+  });
+}
 const S = { openWhy:new Set(), stop:null, nearby:[], visits:[], skew:0, fetchedAt:0, target:'' };
 
 /* ---------- small helpers ---------- */
@@ -312,7 +322,7 @@ async function locate(){
       S.nearby.forEach(st => { st.dir = compass(lat, lon, st.lat, st.lon); });
       // fetch arrivals of the closest stops so the picker can show their lines
       await Promise.all(S.nearby.slice(0,6).map(async st => {
-        try{ const r = await api('/stop/' + st.code); st.visits = r.visits || []; st.vAt = Date.now(); st.lines = linesOf(st.visits); st.dests = destsOf(st.visits); }catch(_){ }
+        try{ const r = await api('/stop/' + st.code); st.visits = dropEnding(r.visits, st.code, st.name); st.vAt = Date.now(); st.lines = linesOf(st.visits); st.dests = destsOf(st.visits); }catch(_){ }
       }));
       renderNearList();
       // prefer the nearest stop (within 150 m of the closest) where the target line arrives
@@ -356,7 +366,9 @@ async function refreshArrivals(){
   setErr('');
   try{
     const d = await api('/stop/' + S.stop.code);
-    S.visits = d.visits || [];
+    const rawN = (d.visits||[]).length;
+    S.visits = dropEnding(d.visits, S.stop.code, S.stop.name);
+    S.hidden = rawN - S.visits.length;
     S.fetchedAt = Date.now();
     if(d.server_epoch) S.skew = d.server_epoch * 1000 - Date.now();
     if(d.stop_name && !S.stop.name){ S.stop.name = d.stop_name; renderStop(); }
@@ -392,6 +404,8 @@ function renderArrivals(){
   $('btnFindLine').style.display = tgt ? 'block' : 'none';
   if(!S.stop){ box.innerHTML = '<div class="panel">בחר תחנה כדי לראות הגעות.</div>'; }
   else if(!list.length){ box.innerHTML = '<div class="panel">אין כרגע אוטובוסים צפויים לתחנה הזו.</div>'; }
+  if(S.stop && S.hidden>0){ const n=document.createElement('div'); n.className='sub'; n.style.cssText='color:#888;padding:4px 8px';
+    n.textContent = 'הסתרתי '+S.hidden+' אוטובוסים שמסיימים נסיעה בתחנה זו'; box.appendChild(n); }
   list.slice(0,3).forEach(v => {
     const min = Math.round((v.t - nowAdj())/60000);
     const mine = tgt && normLine(v.line) === normLine(tgt);
@@ -464,12 +478,14 @@ function closeIdent(){
 async function startCamera(){
   stopCamera();
   try{
-    ID.stream = await navigator.mediaDevices.getUserMedia({
-      video:{ facingMode:{ ideal:'environment' }, width:{ ideal:1920 }, height:{ ideal:1080 } }, audio:false });
+    const vc = ID.camId ? { deviceId:{ exact:ID.camId }, width:{ ideal:1920 }, height:{ ideal:1080 } }
+                        : { facingMode:{ ideal:'environment' }, width:{ ideal:1920 }, height:{ ideal:1080 } };
+    ID.stream = await navigator.mediaDevices.getUserMedia({ video:vc, audio:false });
     $('video').srcObject = ID.stream; await $('video').play();
     const track = ID.stream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     try{ if(caps.focusMode && caps.focusMode.includes('continuous')) await track.applyConstraints({ advanced:[{ focusMode:'continuous' }] }); }catch(_){}
+    fillCamPicker(track, caps);
     const bt = $('btnTorch'); bt.style.display = caps.torch ? 'inline-block' : 'none'; ID.torch = false;
     bt.onclick = async () => { try{ ID.torch = !ID.torch; await track.applyConstraints({ advanced:[{ torch:ID.torch }] }); bt.textContent = ID.torch ? '💡 כבה פנס' : '💡 פנס'; }catch(_){ ID.torch = false; } };
     const z = $('zoom');
@@ -487,6 +503,20 @@ async function startCamera(){
     setBanner('אין גישה למצלמה. אשר הרשאת מצלמה לדף (וודא שהוא נפתח ב-HTTPS).', 'no');
     throw e;
   }
+}
+async function fillCamPicker(track, caps){
+  const sel = $('camSel');
+  try{
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    sel.innerHTML = '';
+    devs.forEach((d, i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = (d.label || ('מצלמה ' + (i + 1))); sel.appendChild(o); });
+    const cur = track.getSettings && track.getSettings().deviceId;
+    if(cur) sel.value = cur;
+    sel.style.display = devs.length > 1 ? 'block' : 'none';
+    const st = track.getSettings ? track.getSettings() : {};
+    ID.camInfo = `${devs.length} מצלמות · פעילה: ${(devs.find(d => d.deviceId === cur) || {}).label || '?'} · ${st.width}×${st.height}${caps.zoom ? ` · זום ${caps.zoom.min}–${caps.zoom.max}` : ' · בלי זום'}`;
+    diag(ID.camInfo);
+  }catch(e){ sel.style.display = 'none'; }
 }
 function stopCamera(){
   if(ID.stream){ ID.stream.getTracks().forEach(t => t.stop()); ID.stream = null; }
@@ -896,7 +926,7 @@ async function findLine(){
     info.textContent = `בודק תחנות ${i + 1}–${Math.min(i + 5, stops.length)} מתוך ${stops.length}…`;
     await Promise.all(stops.slice(i, i + 5).map(async st => {
       try{
-        const visits = (st.visits && Date.now() - (st.vAt || 0) < 20000) ? st.visits : ((await api('/stop/' + st.code)).visits || []);
+        const visits = (st.visits && Date.now() - (st.vAt || 0) < 20000) ? st.visits : dropEnding((await api('/stop/' + st.code)).visits, st.code, st.name);
         st.visits = visits; st.vAt = Date.now();
         visits.filter(v => normLine(v.line) === normLine(line)).map(v => ({ ...v, t: parseEta(v.eta) })).filter(v => !isNaN(v.t))
           .sort((a,b) => a.t - b.t).forEach(v => {
@@ -951,7 +981,7 @@ async function saveCapture(kind, info){
     const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
     const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
     const meta = Object.assign({ time:new Date().toISOString(), kind, mode:ID.mode, stop:S.stop && S.stop.code, target:S.target || null,
-      video:`${v.videoWidth}x${v.videoHeight}`, zoom: ($('zoom') && $('zoom').value) || null, hwZoom:!!ID.hwZoom, engine: ID.usingZX ? 'zxing' : 'native', version: 11, ua:navigator.userAgent }, info || {});
+      video:`${v.videoWidth}x${v.videoHeight}`, zoom: ($('zoom') && $('zoom').value) || null, camera: ID.camInfo || null, hwZoom:!!ID.hwZoom, engine: ID.usingZX ? 'zxing' : 'native', version: 11, ua:navigator.userAgent }, info || {});
     await CAPDB.add({ blob, meta });
     capCount();
   }catch(e){ console.warn('capture failed', e); }
@@ -979,6 +1009,7 @@ async function shareCaptures(){
     setStatus('השיתוף לא נתמך, הקבצים ירדו לתיקיית ההורדות.');
   }
 }
+$('camSel').addEventListener('change', async e => { ID.camId = e.target.value; await startCamera(); setMode(ID.mode); });
 $('btnSnap').addEventListener('click', async () => { await saveCapture('manual', { banner: $('identBanner').textContent, diag: $('diag').textContent }); buzz(80); speak('התמונה נשמרה'); });
 $('btnShareCaps').addEventListener('click', shareCaptures);
 $('btnClearCaps').addEventListener('click', async () => { const n = await capCount(); if(n && confirm(`למחוק ${n} תמונות שמורות?`)){ await CAPDB.clear(); capCount(); } });
@@ -1055,6 +1086,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 12 · שמירת תמונות · 14.12 13:00</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 14 · תחנה סופית · 15.12 12:00</div>
 </body>
 </html>
