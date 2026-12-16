@@ -233,7 +233,7 @@ function verifyInfo(v){
   if(isNaN(age)) return { ok:false, why:'אין מידע מתי האוטובוס שלח מיקום בפעם האחרונה, ולכן הזמן הוא הערכה בלבד.' };
   if(age > VERIFY_MS) return { ok:false, why:`האוטובוס לא שלח מיקום ${ageTxt(age)}. הזמן שמוצג כנראה לפי לוח הזמנים ולא לפי מיקום אמיתי, ולכן אי אפשר לסמוך עליו.` };
   if(v.has_loc === false) return { ok:false, why:'לא התקבל מיקום מהאוטובוס, והזמן הוא הערכה בלבד.' };
-  if(v.confidence && /unreliable|uncertain|unknown/i.test(v.confidence) && !/probably|very/i.test(v.confidence))
+  if(v.confidence && /unreliable|uncertain|unknown|unconfirmed/i.test(v.confidence) && !/probably|very/i.test(v.confidence))
     return { ok:false, why:'המערכת מסמנת את המידע על האוטובוס הזה כלא אמין.' };
   return { ok:true, why:`האוטובוס שלח מיקום ${ageTxt(Math.max(age,0))}. הזמן מחושב ממיקום אמיתי, אבל עדיין זו הערכה: תנועה יכולה לשנות אותו.` };
 }
@@ -581,6 +581,14 @@ function drawBoxes(boxes){
 }
 
 /* ---------- barcode mode ---------- */
+function vehicleCandidates(raw){
+  const d = digitsOf(raw), out = [];
+  const add = x => { if(x && x.length >= 7 && !out.includes(x)) out.push(x); };
+  if(d.length >= 9) add(d.slice(1, 9));
+  for(const L of [8, 7]) for(let i = 0; i + L <= d.length; i++) add(d.slice(i, i + L));
+  add(d);
+  return out;
+}
 function extractVehicleId(raw){
   const d = digitsOf(raw);
   if(d.length >= 9) return d.slice(1, 9);
@@ -623,7 +631,7 @@ async function startBarcode(){
           ID.lastCode = raw; ID.lastCodeAt = Date.now(); ID.lock = Date.now() + 4000;
           diag('נקרא ברקוד: ' + raw); try{ navigator.vibrate && navigator.vibrate(60); }catch(_){}
           await onBarcode(raw);
-          saveCapture('barcode', { raw, vehicle: extractVehicleId(raw), result: $('identBanner').textContent });
+          saveCapture('barcode', { raw, vehicle: bcMap()[bcCode(raw)] || null, result: $('identBanner').textContent });
         } else if(!raw){
           if(frames > 0 && frames % 70 === 0 && (ID.noReadSaved = (ID.noReadSaved || 0) + 1) <= 4) saveCapture('noread', { frames, note:'סרק זמן ממושך בלי למצוא ברקוד' });
           diag(`סורק (${engine}) · ${frames} תמונות · ${v.videoWidth}×${v.videoHeight}${errs ? ' · שגיאות: ' + errs + ' ' + lastErr : ''} · לא נמצא ברקוד`);
@@ -645,9 +653,18 @@ function announceLine(line, extra){
   speak(msg.replace('✓ ', '') + (extra ? '. ' + extra : ''));
 }
 
+/* barcode -> vehicle table. The barcode is NOT the vehicle number; pairs are verified by hand. */
+const BC_SEED = { '1934101025': '68516303' };
+function bcMap(){ let m = {}; try{ m = JSON.parse(localStorage.getItem('bcMap') || '{}'); }catch(_){ } return Object.assign({}, BC_SEED, m); }
+function bcCode(raw){ return digitsOf(raw) || ''; }
 async function onBarcode(raw){
-  const vid = extractVehicleId(raw);
-  if(!vid){ setBanner('הברקוד נסרק אבל לא נמצא בו מספר רכב', 'warn'); speak('לא נמצא מספר רכב בברקוד'); return; }
+  const code = bcCode(raw);
+  const vid = bcMap()[code];
+  if(!vid){
+    setBanner('ברקוד לא מוכר. אי אפשר לדעת את הקו ממנו. הסתכל על מספר הקו שעל האוטובוס.', 'warn');
+    speak('הברקוד לא מוכר. אי אפשר לדעת את הקו ממנו');
+    return;
+  }
   setBanner('מחפש את הרכב ' + vid + '…');
   if(S.stop && Date.now() - S.fetchedAt > 20000) await refreshArrivals();
   const nz = x => String(x||'').replace(/^0+/, '');
@@ -657,12 +674,12 @@ async function onBarcode(raw){
     announceLine(String(hit.line).trim(), age > STALE_MS ? `שים לב: המידע לא עדכני (לפני ${Math.round(age/60000)} דקות)` : '');
     return;
   }
-  // fallback: open-data Stride (may lag, not tied to this stop)
+  // fallback: open-data Stride, short time window (an unbounded query hangs)
   try{
-    const r = await fetch(`${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vid}&order_by=recorded_at_time+desc&limit=1&get_count=false`);
-    const d = await r.json(); const loc = Array.isArray(d) ? d[0] : null;
+    const from = new Date(Date.now() - 20*60000).toISOString().replace(/\.\d+Z$/, 'Z');
+    const r = await fetch(`${STRIDE_BASE}/siri_vehicle_locations/list?siri_ride__vehicle_ref=${vid}&recorded_at_time_from=${from}&limit=50&get_count=false`);
+    const d = await r.json(); const loc = Array.isArray(d) && d.length ? d.reduce((a, b) => a.recorded_at_time > b.recorded_at_time ? a : b) : null;
     if(loc && loc.siri_route__line_ref != null){
-      // line_ref is an internal route id, NOT the public line number: translate it, and never show it as a line
       let pub = null;
       try{ pub = (await api('/route/' + loc.siri_route__line_ref)).line || null; }catch(_){ }
       const ageMin = loc.recorded_at_time ? Math.round((Date.now() - Date.parse(loc.recorded_at_time))/60000) : null;
@@ -670,12 +687,10 @@ async function onBarcode(raw){
         announceLine(String(pub), `לא בטוח: הרכב לא ברשימת התחנה${ageMin != null ? `, והמידע מלפני ${ageMin} דקות` : ''}`);
         return;
       }
-      setBanner(`הרכב ${vid} זוהה, אבל אי אפשר לדעת את מספר הקו שלו. אל תסתמך על זה.`, 'warn');
-      speak('הרכב זוהה, אבל אי אפשר לדעת את מספר הקו. אל תסתמך על זה');
-      return;
     }
   }catch(e){}
-  setBanner(`הרכב ${vid} לא נמצא ברשימת התחנה`, 'warn'); speak('הרכב לא נמצא ברשימת האוטובוסים של התחנה');
+  setBanner(`הרכב ${vid} זוהה, אבל אי אפשר לדעת את הקו שלו עכשיו. אל תסתמך על זה.`, 'warn');
+  speak('הרכב זוהה, אבל אי אפשר לדעת את הקו עכשיו. אל תסתמך על זה');
 }
 
 /* ===== LED dot-matrix sign finder: bright dots -> merged strokes -> crops for OCR ===== */
@@ -1086,6 +1101,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 14 · תחנה סופית · 15.12 12:00</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 16 · טבלת ברקוד · 16.12 11:30</div>
 </body>
 </html>
