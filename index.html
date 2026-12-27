@@ -659,7 +659,9 @@ function bcMap(){ let m = {}; try{ m = JSON.parse(localStorage.getItem('bcMap') 
 function bcCode(raw){ return digitsOf(raw) || ''; }
 async function onBarcode(raw){
   const code = bcCode(raw);
-  const vid = bcMap()[code];
+  // validator-screen QR: 14 digits = 0 + 8-digit vehicle (license) + 2 digits + 3-digit suffix (verified on a real bus screen)
+  let vid = bcMap()[code];
+  if(!vid && /^0\d{13}$/.test(code)) vid = code.slice(1, 9);
   if(!vid){
     setBanner('ברקוד לא מוכר. אי אפשר לדעת את הקו ממנו. הסתכל על מספר הקו שעל האוטובוס.', 'warn');
     speak('הברקוד לא מוכר. אי אפשר לדעת את הקו ממנו');
@@ -1101,6 +1103,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 16 · טבלת ברקוד · 16.12 11:30</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 17 · ברקוד מסך תיקוף · 27.12 10:30</div>
 </body>
 </html>
