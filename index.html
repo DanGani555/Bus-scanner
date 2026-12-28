@@ -226,6 +226,7 @@ function parseEta(s){
 }
 const VERIFY_MS = 3 * 60 * 1000;
 function verifyInfo(v){
+  if(v.ghost) return { ok:false, why:'האוטובוס נעלם מהנתונים רגע לפני ההגעה לתחנה, כנראה הוא נמצא בתחנה עכשיו. אני משאיר אותו חצי דקה, אבל זו הערכה ולא מידע מאומת.' };
   const rec = parseEta(v.recorded_at);
   const age = isNaN(rec) ? NaN : (Date.now() + S.skew - rec);
   const ageTxt = ms => ms < 90000 ? `לפני ${Math.max(1, Math.round(ms/1000))} שניות`
@@ -237,6 +238,7 @@ function verifyInfo(v){
     return { ok:false, why:'המערכת מסמנת את המידע על האוטובוס הזה כלא אמין.' };
   return { ok:true, why:`האוטובוס שלח מיקום ${ageTxt(Math.max(age,0))}. הזמן מחושב ממיקום אמיתי, אבל עדיין זו הערכה: תנועה יכולה לשנות אותו.` };
 }
+function etaLabel(v){ return v.ghost ? 'כנראה בתחנה עכשיו' : minutesLabel(Math.round((v.t - nowAdj())/60000)); }
 function minutesLabel(min){
   if(min <= 0) return 'מגיע עכשיו';
   if(min === 1) return 'בעוד דקה';
@@ -245,8 +247,8 @@ function minutesLabel(min){
 }
 function setErr(m){ $('err').textContent = m || ''; }
 function setStatus(m){ $('status').textContent = m || ''; }
-async function api(path){
-  const ctrl = new AbortController(); const to = setTimeout(()=>ctrl.abort(), 12000);
+async function api(path, ms){
+  const ctrl = new AbortController(); const to = setTimeout(()=>ctrl.abort(), ms || 12000);
   try{
     const r = await fetch(PROXY_BASE + path, { signal: ctrl.signal });
     if(!r.ok) throw new Error('HTTP ' + r.status);
@@ -361,14 +363,33 @@ async function selectStop(st){
   await refreshArrivals();
 }
 
+/* The feed drops a bus a few seconds before it reaches the stop. Keep it for ~30 s after its ETA
+   as "probably at the stop", unless the same vehicle is already reported on a newer trip (= it moved on). */
+const vkey = v => `${v.vehicle}|${v.line}|${v.journey || ''}`;
+function keepGhosts(prev, fresh){
+  const now = nowAdj(), have = new Set(fresh.map(vkey)), vehicles = new Set(fresh.map(v => String(v.vehicle)));
+  const out = [];
+  for(const v of prev){
+    if(have.has(vkey(v)) || vehicles.has(String(v.vehicle))) continue;
+    const t = parseEta(v.eta);
+    if(isNaN(t) || now - t > 30000) continue;                 // old news
+    if(!v.ghost && t - now > 120000) continue;                // vanished while still far: not "about to arrive"
+    out.push({ ...v, ghost: true });
+  }
+  return out;
+}
 async function refreshArrivals(){
   if(!S.stop) return;
   setErr('');
   try{
     const d = await api('/stop/' + S.stop.code);
     const rawN = (d.visits||[]).length;
-    S.visits = dropEnding(d.visits, S.stop.code, S.stop.name);
-    S.hidden = rawN - S.visits.length;
+    const prev = (S.visitsStop === S.stop.code) ? S.visits : [];
+    const fresh = dropEnding(d.visits, S.stop.code, S.stop.name);
+    S.hidden = rawN - fresh.length;
+    if(d.server_epoch) S.skew = d.server_epoch * 1000 - Date.now();
+    S.visits = fresh.concat(keepGhosts(prev, fresh));
+    S.visitsStop = S.stop.code;
     S.fetchedAt = Date.now();
     if(d.server_epoch) S.skew = d.server_epoch * 1000 - Date.now();
     if(d.stop_name && !S.stop.name){ S.stop.name = d.stop_name; renderStop(); }
@@ -383,7 +404,7 @@ function upcoming(){
   const now = nowAdj();
   const all = S.visits
     .map(v => ({ ...v, t: parseEta(v.eta) }))
-    .filter(v => !isNaN(v.t) && v.t > now - 90*1000)
+    .filter(v => !isNaN(v.t) && v.t > now - 90*1000 && (!v.ghost || v.t > now - 30*1000))
     .sort((a,b) => a.t - b.t);
   // the same trip can be reported twice: keep one entry per trip (prefer the one with the freshest position report)
   const byTrip = new Map(), out = [];
@@ -411,9 +432,9 @@ function renderArrivals(){
     const mine = tgt && normLine(v.line) === normLine(tgt);
     const div = document.createElement('div'); div.className = 'card' + (mine ? ' mine' : '');
     const vi = verifyInfo(v);
-    div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(min)}, ${vi.ok ? 'מאומת' : 'לא מאומת'}${mine ? ', הקו שלך' : ''}`);
+    div.setAttribute('aria-label', `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${etaLabel(v)}, ${vi.ok ? 'מאומת' : 'לא מאומת'}${mine ? ', הקו שלך' : ''}`);
     div.innerHTML = `<div class="num">${String(v.line).replace(/</g,'&lt;')}</div>
-      <div><div class="eta">${minutesLabel(min)}</div>${v.dest ? '<div class="sub">לכיוון ' + String(v.dest).replace(/</g,'&lt;') + '</div>' : ''}${mine ? '<div class="sub me">הקו שלך</div>' : ''}
+      <div><div class="eta">${etaLabel(v)}</div>${v.dest ? '<div class="sub">לכיוון ' + String(v.dest).replace(/</g,'&lt;') + '</div>' : ''}${mine ? '<div class="sub me">הקו שלך</div>' : ''}
       <button class="vbadge ${vi.ok ? 'v-ok' : 'v-no'}" aria-expanded="false">${vi.ok ? '✓ מאומת' : '✕ לא מאומת'} · למה?</button></div>
       <div class="vreason ${vi.ok ? 'v-ok' : 'v-no'}" role="status" hidden>${vi.why}</div>`;
     const bt = div.querySelector('.vbadge'), rs = div.querySelector('.vreason');
@@ -428,7 +449,7 @@ function renderArrivals(){
   if(tgt && S.stop){
     const hit = list.find(v => normLine(v.line) === normLine(tgt));
     my.style.display = 'block';
-    if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${minutesLabel(min)} · ${verifyInfo(hit).ok ? 'מאומת' : 'לא מאומת'}`; }
+    if(hit){ const min = Math.round((hit.t - nowAdj())/60000); my.className = 'ok'; my.textContent = `הקו שלך (${tgt}) ${etaLabel(hit)} · ${verifyInfo(hit).ok ? 'מאומת' : 'לא מאומת'}`; }
     else { my.className = 'no'; my.textContent = `הקו שלך (${tgt}) לא ברשימת ההגעות הקרובות`; }
   } else my.style.display = 'none';
 }
@@ -438,10 +459,10 @@ function arrivalsSpeech(){
   if(!S.stop) return 'לא נבחרה תחנה';
   let msg = (S.stop.name ? 'תחנה ' + S.stop.name + '. ' : '');
   if(!list.length) return msg + 'אין כרגע אוטובוסים צפויים.';
-  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${minutesLabel(Math.round((v.t - nowAdj())/60000))}, ${verifyInfo(v).ok ? 'מאומת' : 'לא מאומת'}`).join('. ');
+  msg += 'האוטובוסים הבאים: ' + list.map(v => `קו ${v.line}${v.dest ? ' לכיוון ' + v.dest : ''}, ${etaLabel(v)}, ${verifyInfo(v).ok ? 'מאומת' : 'לא מאומת'}`).join('. ');
   if(S.target){
     const hit = upcoming().find(v => normLine(v.line) === normLine(S.target));
-    msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${minutesLabel(Math.round((hit.t - nowAdj())/60000))}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
+    msg += '. ' + (hit ? `הקו שלך, ${S.target}, ${etaLabel(hit)}` : `הקו שלך, ${S.target}, לא צפוי בקרוב`);
   }
   return msg;
 }
@@ -676,6 +697,19 @@ async function onBarcode(raw){
     announceLine(String(hit.line).trim(), age > STALE_MS ? `שים לב: המידע לא עדכני (לפני ${Math.round(age/60000)} דקות)` : '');
     return;
   }
+  // server-side snapshot of all active vehicles (works for a bus that is not at this stop)
+  try{
+    const vi = await api('/vehicle/' + vid, 45000);
+    if(vi && vi.line){
+      const age = vi.recorded_at ? Date.now() + S.skew - Date.parse(vi.recorded_at) : 0;
+      const notes = [];
+      if(vi.dest) notes.push('נוסע ל' + vi.dest);
+      if(vi.next_stop) notes.push('התחנה הבאה ' + vi.next_stop);
+      if(age > STALE_MS) notes.push(`שים לב: המידע לא עדכני (לפני ${Math.round(age/60000)} דקות)`);
+      announceLine(String(vi.line).trim(), notes.join('. '));
+      return;
+    }
+  }catch(e){ diag('vehicle lookup: ' + e.message); }
   // fallback: open-data Stride, short time window (an unbounded query hangs)
   try{
     const from = new Date(Date.now() - 20*60000).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -1103,6 +1137,6 @@ document.addEventListener('visibilitychange', () => { if(!document.hidden && S.s
   locate();
 })();
 </script>
-<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 17 · ברקוד מסך תיקוף · 27.12 10:30</div>
+<div style="text-align:center;color:#888;font-size:13px;padding:12px 0 24px">גרסה 20 · חיפוש רכב · 28.12 10:30</div>
 </body>
 </html>
